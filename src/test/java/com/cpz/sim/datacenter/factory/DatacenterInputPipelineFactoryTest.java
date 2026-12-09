@@ -43,6 +43,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
@@ -151,7 +152,9 @@ class DatacenterInputPipelineFactoryTest {
         );
 
         SimulationTick tick = engine.step();
-        recorder.record(tick);
+        var step = recorder.record(tick);
+        assertTrue(step.globalCoolingCapacityUtilization().isEmpty());
+        assertTrue(step.operationalSnapshot().globalCoolingCapacityUtilization().isEmpty());
 
         double expectedHa03Temperature =
                 new SimulatedAisleTemperatureInputSource().temperatureCelsius("HA03", tick);
