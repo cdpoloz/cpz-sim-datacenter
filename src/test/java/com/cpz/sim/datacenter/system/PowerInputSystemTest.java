@@ -12,14 +12,19 @@ import com.cpz.sim.datacenter.model.Server;
 import com.cpz.sim.datacenter.model.ServerConfig;
 import com.cpz.sim.datacenter.model.ServerLocation;
 import com.cpz.sim.datacenter.model.ServerRole;
+import com.cpz.sim.foundation.engine.SimulationEngine;
+import com.cpz.sim.foundation.time.SimulationClock;
 import com.cpz.sim.foundation.time.SimulationTick;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -88,6 +93,40 @@ class PowerInputSystemTest {
         assertEquals(0.25, small.getUtilization(), 0.0001);
         assertEquals(0.5, large.getUtilization(), 0.0001);
         assertEquals(450.0f, datacenter.getTotalItPowerWatts());
+    }
+
+    @Test
+    void shouldQueryRackPowerAgainWhenEngineResetRepeatsFirstTick() {
+        Server small = server("U01", config("small", 100.0f, 300.0f), HardwareStatus.OK);
+        Server large = server("U02", config("large", 100.0f, 500.0f), HardwareStatus.OK);
+        Datacenter datacenter = rackPowerDatacenter(small, large);
+        Map<RackLocation, Double> rackPowerWatts = new HashMap<>();
+        rackPowerWatts.put(RACK_LOCATION, 450.0);
+        List<SimulationTick> rackQueries = new ArrayList<>();
+        ServerPowerInputSource source = new RackPowerToServerPowerInputSource(datacenter, (rack, tick) -> {
+            rackQueries.add(tick);
+            return rackPowerWatts.get(rack);
+        });
+        SimulationEngine engine = new SimulationEngine(new SimulationClock(Duration.ofMinutes(1)));
+        engine.register(new PowerInputSystem(datacenter, source));
+
+        SimulationTick firstTick = engine.step();
+
+        assertEquals(1L, firstTick.index());
+        assertEquals(List.of(firstTick), rackQueries);
+        assertEquals(150.0f, small.getCurrentPowerWatts());
+        assertEquals(300.0f, large.getCurrentPowerWatts());
+
+        engine.reset();
+        rackPowerWatts.put(RACK_LOCATION, 600.0);
+        SimulationTick restartedTick = engine.step();
+
+        assertEquals(firstTick, restartedTick);
+        assertAll(
+                () -> assertEquals(List.of(firstTick, restartedTick), rackQueries),
+                () -> assertEquals(200.0f, small.getCurrentPowerWatts()),
+                () -> assertEquals(400.0f, large.getCurrentPowerWatts())
+        );
     }
 
     @Test

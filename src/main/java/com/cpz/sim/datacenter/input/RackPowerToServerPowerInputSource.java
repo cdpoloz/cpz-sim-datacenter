@@ -74,6 +74,12 @@ public final class RackPowerToServerPowerInputSource implements ServerPowerInput
         return rackPowerByServer.getOrDefault(server.getLocation(), 0.0);
     }
 
+    @Override
+    public void reset() {
+        cachedPowerByRack.clear();
+        cachedTickIndex = Long.MIN_VALUE;
+    }
+
     private Map<ServerLocation, Double> distributeRackPower(RackLocation rackLocation, SimulationTick tick) {
         double rackPowerWatts = rackPowerInputSource.currentPowerWatts(rackLocation, tick);
         validateRackPower(rackPowerWatts);

@@ -20,4 +20,10 @@ public interface ServerPowerInputSource {
      * @return power in watts
      */
     double currentPowerWatts(Server server, SimulationTick tick);
+
+    /**
+     * Discards state from the previous simulation run when the simulation resets.
+     */
+    default void reset() {
+    }
 }

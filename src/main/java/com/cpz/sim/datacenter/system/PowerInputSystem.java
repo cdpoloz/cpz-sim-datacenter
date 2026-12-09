@@ -50,6 +50,7 @@ public final class PowerInputSystem implements Simulatable {
 
     @Override
     public void reset() {
+        powerInputSource.reset();
         for (Server server : datacenter.getServers()) {
             server.setCurrentPowerWatts(0.0);
             server.estimateUtilizationFromCurrentPower();
