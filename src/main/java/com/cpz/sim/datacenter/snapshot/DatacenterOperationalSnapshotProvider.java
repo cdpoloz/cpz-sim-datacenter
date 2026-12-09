@@ -144,6 +144,7 @@ public final class DatacenterOperationalSnapshotProvider {
     }
 
     /** Combines completed room/rack cooling and electrical captures exactly once. */
+    /** Combines the room and rack cooling captures from the same completed coupled tick when both are present. */
     public DatacenterOperationalSnapshot snapshot(
             EnergyConsumptionSnapshot energySnapshot, TemperatureSnapshot temperatureSnapshot,
             HealthSnapshot healthSnapshot, Optional<CoolingSnapshot> coolingSnapshot,
@@ -163,12 +164,6 @@ public final class DatacenterOperationalSnapshotProvider {
             if (rack.tickIndex() != energySnapshot.tickIndex()
                     || Double.compare(rack.elapsedSeconds(), energySnapshot.elapsedSeconds()) != 0)
                 throw new IllegalArgumentException("rack cooling must have the same tick and elapsed time");
-            if (coolingSnapshot.isPresent()) {
-                Set<String> roomCodes = coolingSnapshot.orElseThrow().units().stream()
-                        .map(CoolingUnitSnapshot::unitCode).collect(Collectors.toSet());
-                for (var unit : rack.units()) if (roomCodes.contains(unit.unitCode()))
-                    throw new IllegalArgumentException("cooling unit appears in both room and rack captures: " + unit.unitCode());
-            }
         });
         facilityEnergySnapshot.ifPresent(facility -> {
             double difference = Math.abs(facility.consumedItEnergyWh() - energySnapshot.consumedEnergyWh());
@@ -240,7 +235,8 @@ public final class DatacenterOperationalSnapshotProvider {
                 pue,
                 roomAirSnapshot,
                 rackCoolingSnapshot,
-                facilityEnergySnapshot
+                facilityEnergySnapshot,
+                coolingSnapshot
         );
     }
 
