@@ -48,6 +48,9 @@ class DatacenterSimulationStepSnapshotTest {
         assertEquals(10L, snapshot.tickIndex());
         assertEquals(600.0, snapshot.elapsedSeconds());
         assertTrue(snapshot.hasCoolingSnapshot());
+        assertEquals(0.3, snapshot.globalCoolingCapacityUtilization().orElseThrow());
+        assertEquals(snapshot.globalCoolingCapacityUtilization(),
+                snapshot.operationalSnapshot().globalCoolingCapacityUtilization());
     }
 
     @Test
@@ -62,6 +65,7 @@ class DatacenterSimulationStepSnapshotTest {
                 );
 
         assertFalse(snapshot.hasCoolingSnapshot());
+        assertTrue(snapshot.globalCoolingCapacityUtilization().isEmpty());
     }
 
     @Test
