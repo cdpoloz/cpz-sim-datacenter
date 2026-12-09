@@ -2,9 +2,12 @@ package com.cpz.sim.datacenter.snapshot;
 
 import com.cpz.sim.datacenter.model.RackLocation;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalDouble;
+import java.util.stream.Collectors;
 
 /**
  * Immutable operational view of the datacenter for one simulation tick.
@@ -37,15 +40,29 @@ public record DatacenterOperationalSnapshot(
         double pue,
         Optional<RoomAirTemperatureSnapshot> roomAirSnapshot,
         Optional<RackCoolingSnapshot> rackCoolingSnapshot,
-        Optional<FacilityEnergySnapshot> facilityEnergySnapshot
+        Optional<FacilityEnergySnapshot> facilityEnergySnapshot,
+        Optional<CoolingSnapshot> roomCoolingSnapshot
 ) {
 
     private static final double POWER_EPSILON = 1.0e-9;
+    private static final double ROOM_INFLUENCE_WEIGHT_TOLERANCE = 1.0e-9;
 
     public DatacenterOperationalSnapshot {
         Objects.requireNonNull(roomAirSnapshot, "roomAirSnapshot must not be null");
         Objects.requireNonNull(rackCoolingSnapshot, "rackCoolingSnapshot must not be null");
         Objects.requireNonNull(facilityEnergySnapshot, "facilityEnergySnapshot must not be null");
+        Objects.requireNonNull(roomCoolingSnapshot, "roomCoolingSnapshot must not be null");
+        roomCoolingSnapshot.ifPresent(room -> {
+            if (room.tickIndex() != tickIndex)
+                throw new IllegalArgumentException("room cooling must represent the same tick");
+            rackCoolingSnapshot.ifPresent(rack -> {
+                var roomCodes = room.units().stream().map(CoolingUnitSnapshot::unitCode).collect(Collectors.toSet());
+                for (var unit : rack.units()) {
+                    if (roomCodes.contains(unit.unitCode()))
+                        throw new IllegalArgumentException("cooling unit appears in both room and rack captures: " + unit.unitCode());
+                }
+            });
+        });
         rackCoolingSnapshot.ifPresent(rack -> {
             if (rack.tickIndex() != tickIndex || Double.compare(rack.elapsedSeconds(), elapsedSeconds) != 0)
                 throw new IllegalArgumentException("rack cooling must represent the same tick and elapsed time");
@@ -129,6 +146,31 @@ public record DatacenterOperationalSnapshot(
         );
     }
 
+    /** Preserves the constructor used before room cooling was retained in this snapshot. */
+    public DatacenterOperationalSnapshot(long tickIndex, double elapsedSeconds,
+            Map<RackLocation, RackOperationalSnapshot> racks, Map<String, ColumnOperationalSnapshot> columns,
+            Map<String, ServerGroupOperationalSnapshot> serverGroups, double averageOnlineServerTemperatureCelsius,
+            Optional<RackLocation> hottestRackLocation, double hottestRackAverageTemperatureCelsius,
+            double totalItUtilization, double idleItPowerWatts, double maxItPowerWatts, double currentItPowerWatts,
+            double coolingPowerWatts, double totalFacilityPowerWatts, double pue,
+            Optional<RoomAirTemperatureSnapshot> roomAirSnapshot, Optional<RackCoolingSnapshot> rackCoolingSnapshot,
+            Optional<FacilityEnergySnapshot> facilityEnergySnapshot) {
+        this(tickIndex, elapsedSeconds, racks, columns, serverGroups, averageOnlineServerTemperatureCelsius,
+                hottestRackLocation, hottestRackAverageTemperatureCelsius, totalItUtilization, idleItPowerWatts,
+                maxItPowerWatts, currentItPowerWatts, coolingPowerWatts, totalFacilityPowerWatts, pue,
+                roomAirSnapshot, rackCoolingSnapshot, facilityEnergySnapshot, Optional.empty());
+    }
+
+    /** Attaches the room cooling capture to an operational view built through an older constructor. */
+    public DatacenterOperationalSnapshot(DatacenterOperationalSnapshot source, CoolingSnapshot roomCoolingSnapshot) {
+        this(source.tickIndex(), source.elapsedSeconds(), source.racks(), source.columns(), source.serverGroups(),
+                source.averageOnlineServerTemperatureCelsius(), source.hottestRackLocation(),
+                source.hottestRackAverageTemperatureCelsius(), source.totalItUtilization(), source.idleItPowerWatts(),
+                source.maxItPowerWatts(), source.currentItPowerWatts(), source.coolingPowerWatts(),
+                source.totalFacilityPowerWatts(), source.pue(), source.roomAirSnapshot(), source.rackCoolingSnapshot(),
+                source.facilityEnergySnapshot(), Optional.of(roomCoolingSnapshot));
+    }
+
     /** Preserves the constructor introduced with independent room-air snapshots. */
     public DatacenterOperationalSnapshot(long tickIndex, double elapsedSeconds,
             Map<RackLocation, RackOperationalSnapshot> racks, Map<String, ColumnOperationalSnapshot> columns,
@@ -148,6 +190,39 @@ public record DatacenterOperationalSnapshot(
     }
     public double consumedFacilityEnergyWh() {
         return facilityEnergySnapshot.map(FacilityEnergySnapshot::consumedFacilityEnergyWh).orElse(Double.NaN);
+    }
+
+    /**
+     * Returns the fraction of available thermal cooling capacity used at this tick.
+     * Room zones contribute their used and allocated capacity. Dedicated rack units
+     * contribute their actual heat extraction and enabled nominal capacity.
+     *
+     * @return a fraction in {@code [0.0, 1.0]}, or empty when both cooling captures are absent.
+     *         A capture with zero available capacity returns {@code 0.0}.
+     * @throws IllegalStateException if the captured capacity totals are non-finite or inconsistent
+     */
+    public OptionalDouble globalCoolingCapacityUtilization() {
+        if (roomCoolingSnapshot.isEmpty() && rackCoolingSnapshot.isEmpty()) return OptionalDouble.empty();
+
+        var zones = roomCoolingSnapshot.map(CoolingSnapshot::zones).orElseGet(List::of);
+        double usedWatts = zones.stream().mapToDouble(CoolingZoneSnapshot::usedCoolingCapacityWatts).sum()
+                + rackCoolingSnapshot.map(RackCoolingSnapshot::totalActualCoolingPowerWatts).orElse(0.0);
+        double availableWatts = roomCoolingSnapshot.map(DatacenterOperationalSnapshot::roomAvailableCoolingCapacityWatts)
+                .orElse(0.0)
+                + rackCoolingSnapshot.map(rack -> rack.units().stream()
+                        .mapToDouble(unit -> unit.equipment().currentCoolingPowerWatts()).sum()).orElse(0.0);
+        if (!Double.isFinite(usedWatts) || !Double.isFinite(availableWatts) || usedWatts > availableWatts)
+            throw new IllegalStateException("global cooling capacity totals must be finite and used capacity cannot exceed available capacity");
+        return OptionalDouble.of(availableWatts == 0.0 ? 0.0 : usedWatts / availableWatts);
+    }
+
+    private static double roomAvailableCoolingCapacityWatts(CoolingSnapshot room) {
+        double allocatedWatts = room.zones().stream().mapToDouble(CoolingZoneSnapshot::availableCoolingCapacityWatts).sum();
+        double enabledWatts = room.units().stream().mapToDouble(CoolingUnitSnapshot::currentCoolingPowerWatts).sum();
+        // The room model accepts influence weights summing to one within this tolerance.
+        if (!Double.isFinite(enabledWatts) || allocatedWatts - enabledWatts > enabledWatts * ROOM_INFLUENCE_WEIGHT_TOLERANCE)
+            throw new IllegalStateException("room zone allocation exceeds enabled room cooling capacity or is non-finite");
+        return allocatedWatts;
     }
 
     /** Preserves the constructor used before independent room-air snapshots. */
