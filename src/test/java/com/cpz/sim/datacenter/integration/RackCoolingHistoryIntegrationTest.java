@@ -35,7 +35,8 @@ class RackCoolingHistoryIntegrationTest {
     }
 
     private static Fixture fixture(boolean roomCooling, boolean secondRack, HeatRejectionDestination destination) {
-        var influences = List.of(new CoolingZoneInfluenceConfigDefinition("Z", 1));
+        var influences = List.of(new CoolingZoneInfluenceConfigDefinition("Z1", 0.25),
+                new CoolingZoneInfluenceConfigDefinition("Z2", 0.75));
         var units = new java.util.ArrayList<RackCoolingUnitConfigDefinition>();
         units.add(new RackCoolingUnitConfigDefinition("RC1", "C01", "R01", 30, 10000, 40,
                 0.1, 2000, 18, 500, destination, true));
@@ -49,7 +50,8 @@ class RackCoolingHistoryIntegrationTest {
                         new ServerDefinition("C02", "R01", "S01", "M", "OK", ServerRole.GENERAL_PURPOSE)),
                 new TemperatureSystemOptionsDefinition(24, 24, 5000, 8), null,
                 roomCooling ? new CoolingConfigDefinition(
-                        List.of(new CoolingZoneConfigDefinition("Z", List.of("C01", "C02"), List.of("R01"))),
+                        List.of(new CoolingZoneConfigDefinition("Z1", List.of("C01"), List.of("R01")),
+                                new CoolingZoneConfigDefinition("Z2", List.of("C02"), List.of("R01"))),
                         List.of(new SupplyCoolingUnitConfigDefinition("SUP", 1, 400, 1000, 18, influences, true)),
                         List.of(new ExhaustCoolingUnitConfigDefinition("EXH", 1, 200, influences, true)),
                         new CoolingSystemOptionsDefinition(1.204, 1005, 24, 0.95, 0.1, 1000, 300)) : null,
@@ -70,6 +72,35 @@ class RackCoolingHistoryIntegrationTest {
         var recorder = new DatacenterSimulationHistoryRecorder(energyProvider, temperatureProvider, healthProvider,
                 operations, coupled::lastCoolingSnapshot, new DatacenterSimulationHistory(), Optional.empty(), coupled::lastSnapshot);
         return new Fixture(dc, coupled, energy, health, operations, energyProvider, temperatureProvider, healthProvider, recorder);
+    }
+
+    @ParameterizedTest
+    @EnumSource(HeatRejectionDestination.class)
+    void globalCoolingUtilizationCountsSeparateEndOfTickRoomAndRackExtraction(HeatRejectionDestination destination) {
+        var f = fixture(true, false, destination);
+        var tick = f.advance(1);
+        var thermal = f.coupled.lastSnapshot().orElseThrow();
+        var room = f.coupled.lastCoolingSnapshot().orElseThrow();
+        var rack = thermal.rackCoolingSnapshot().orElseThrow().units().getFirst();
+        // The two room paths share one 1000 W supply and both reach their allocated limits.
+        assertEquals(250, room.findZone("Z1").orElseThrow().usedCoolingCapacityWatts());
+        assertEquals(750, room.findZone("Z2").orElseThrow().usedCoolingCapacityWatts());
+        assertEquals(400, room.totalGeneratedHeatWatts());
+        assertTrue(rack.actualCoolingPowerWatts() > 0 && rack.actualCoolingPowerWatts() < 2000);
+        double expected = (1000 + rack.actualCoolingPowerWatts()) / 3000;
+
+        var current = f.operations.snapshot(f.energyProvider.snapshot(tick), f.temperatures.snapshot(tick),
+                f.healthProvider.snapshot(tick), Optional.of(room), Optional.of(thermal.roomAir()),
+                thermal.rackCoolingSnapshot(), thermal.facilityEnergySnapshot());
+        assertEquals(expected, current.globalCoolingCapacityUtilization().orElseThrow(), 1e-12);
+
+        f.controls().disable("RC1");
+        f.recorder.record(tick);
+        var next = f.recorder.record(f.advance(2));
+        var historical = f.recorder.history().find(tick.index()).orElseThrow();
+        assertEquals(current.globalCoolingCapacityUtilization(), historical.globalCoolingCapacityUtilization());
+        assertEquals(current.globalCoolingCapacityUtilization(), historical.operationalSnapshot().globalCoolingCapacityUtilization());
+        assertEquals(1.0, next.globalCoolingCapacityUtilization().orElseThrow());
     }
 
     @ParameterizedTest
@@ -116,6 +147,8 @@ class RackCoolingHistoryIntegrationTest {
         assertNotEquals(step.operationalSnapshot().averageOnlineServerTemperatureCelsius(), first.airTemperatureCelsius());
         assertTrue(first.actualCoolingPowerWatts() <= first.equipment().currentCoolingPowerWatts());
         assertEquals(first.actualCoolingPowerWatts() + 500, first.heatRejectionPowerWatts());
+        assertEquals((first.actualCoolingPowerWatts() + second.actualCoolingPowerWatts()) / 4000,
+                step.globalCoolingCapacityUtilization().orElseThrow(), 1e-12);
         var ledger = step.coupledThermalSnapshot().orElseThrow();
         assertEquals(first.electricalEnergyJoules() + second.electricalEnergyJoules(), ledger.rackCoolingElectricalEnergyJoules(), 1e-8);
         assertEquals(first.removedHeatJoules() + second.removedHeatJoules(), ledger.rackRemovedHeatJoules(), 1e-8);
@@ -142,6 +175,7 @@ class RackCoolingHistoryIntegrationTest {
         assertEquals(0, rack.rejectedHeatJoules());
         assertNotEquals(0, rack.heatTransferredToRoomJoules());
         assertEquals(0, second.operationalSnapshot().coolingPowerWatts());
+        assertEquals(0.0, second.globalCoolingCapacityUtilization().orElseThrow());
         assertEquals(1, second.operationalSnapshot().pue());
         assertEquals(500.0 / 60, second.facilityEnergySnapshot().orElseThrow().consumedRackCoolingEnergyWh(), 1e-10);
         assertEquals(500, first.rackCoolingSnapshot().orElseThrow().totalElectricalPowerWatts());
