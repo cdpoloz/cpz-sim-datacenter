@@ -1,6 +1,7 @@
 package com.cpz.sim.datacenter.integration;
 
 import com.cpz.sim.datacenter.config.definition.*;
+import com.cpz.sim.datacenter.cooling.ServerHeatLoadProvider;
 import com.cpz.sim.datacenter.factory.*;
 import com.cpz.sim.datacenter.input.DatacenterDataInputMode;
 import com.cpz.sim.datacenter.input.PowerInputGranularity;
@@ -322,6 +323,7 @@ class CoupledRoomTemperatureIntegrationTest {
         assertEquals(operational.roomTemperatureCelsius(), operational.averageOnlineServerTemperatureCelsius());
         assertEquals(400.0, operational.totalFacilityPowerWatts());
         assertEquals(1.0, operational.pue());
+        assertEquals(0.0, operational.globalCoolingCapacityUtilization().orElseThrow());
         f.cooling.orElseThrow().enable("SUP");
         f.cooling.orElseThrow().enable("EXH");
         advance(f, 2, 60);
@@ -331,6 +333,8 @@ class CoupledRoomTemperatureIntegrationTest {
         assertEquals(600.0, second.operationalSnapshot().coolingPowerWatts());
         assertEquals(1000.0, second.operationalSnapshot().totalFacilityPowerWatts());
         assertEquals(2.5, second.operationalSnapshot().pue());
+        assertEquals(1.0, second.globalCoolingCapacityUtilization().orElseThrow());
+        assertEquals(0.0, history.find(1).orElseThrow().globalCoolingCapacityUtilization().orElseThrow());
         assertEquals(0.0, first.operationalSnapshot().coolingPowerWatts());
         assertEquals(2, history.snapshots().size());
         assertEquals(first, history.snapshots().getFirst());
@@ -342,6 +346,33 @@ class CoupledRoomTemperatureIntegrationTest {
         assertTrue(history.snapshots().isEmpty());
         assertTrue(f.coupled.lastCoolingSnapshot().isEmpty());
         assertTrue(f.coupled.lastSnapshot().isEmpty());
+    }
+
+    @Test
+    void standaloneZoneHistoryKeepsModeledCapacityAllocation() {
+        var f = fixture(24.0, 24.0, 0.0, true, 1000.0);
+        var cooling = new CoolingSimulationSystem(f.cooling.orElseThrow(), new ServerHeatLoadProvider(f.datacenter));
+        cooling.coolingSystem().enable("SUP");
+        cooling.coolingSystem().enable("EXH");
+        f.datacenter.getServers().forEach(server -> server.setCurrentPowerWatts(200));
+        var energy = new EnergyConsumptionSystem(f.datacenter);
+        var health = new ServerHealthSystem(f.datacenter, f.temperatures, ServerHealthOptions.defaults());
+        var recorder = new DatacenterSimulationHistoryRecorder(
+                new EnergyConsumptionSnapshotProvider(f.datacenter, energy),
+                new TemperatureSnapshotProvider(f.datacenter, f.temperatures, f.options),
+                new HealthSnapshotProvider(f.datacenter, health, f.temperatures),
+                new DatacenterOperationalSnapshotProvider(f.datacenter), cooling::lastSnapshot);
+
+        var tick = tick(1, 60);
+        cooling.update(tick);
+        health.update(tick);
+        energy.update(tick);
+        var step = recorder.record(tick);
+
+        assertTrue(step.coupledThermalSnapshot().isEmpty());
+        assertEquals(0.4, step.operationalSnapshot().globalCoolingCapacityUtilization().orElseThrow());
+        assertEquals(step.globalCoolingCapacityUtilization(),
+                recorder.history().latest().orElseThrow().globalCoolingCapacityUtilization());
     }
 
     @Test
