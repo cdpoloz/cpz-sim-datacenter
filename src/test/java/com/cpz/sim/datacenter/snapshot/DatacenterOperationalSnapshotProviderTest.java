@@ -523,7 +523,7 @@ class DatacenterOperationalSnapshotProviderTest {
                                 new CoolingZoneSnapshot(
                                         "ZONE-01",
                                         760.0,
-                                        10_000.0,
+                                        1000.0,
                                         760.0,
                                         0.0,
                                         8.0,
@@ -531,6 +531,9 @@ class DatacenterOperationalSnapshotProviderTest {
                                         18.0,
                                         25.0,
                                         0.1
+                                ),
+                                new CoolingZoneSnapshot(
+                                        "ZONE-02", 0.0, 9000.0, 0.0, 0.0, 0.0, 0.0, 18.0, 18.0, 0.0
                                 )
                         )
                 );
@@ -550,8 +553,21 @@ class DatacenterOperationalSnapshotProviderTest {
                 () -> assertTrue(snapshot.hasPue()),
                 () -> assertEquals(200.0, snapshot.coolingPowerWatts(), EPSILON),
                 () -> assertEquals(960.0, snapshot.totalFacilityPowerWatts(), EPSILON),
-                () -> assertEquals(960.0 / 760.0, snapshot.pue(), EPSILON)
+                () -> assertEquals(960.0 / 760.0, snapshot.pue(), EPSILON),
+                () -> assertEquals(0.076, snapshot.globalCoolingCapacityUtilization().orElseThrow(), EPSILON)
         );
+    }
+
+    @Test
+    void shouldRejectOverallocatedRoomCapacityWhenReadingGlobalUtilization() {
+        var room = new CoolingSnapshot(TICK_INDEX,
+                List.of(new CoolingUnitSnapshot("SUPPLY-01", CoolingUnitType.SUPPLY, true, 2.0, 1000.0)),
+                List.of(new CoolingZoneSnapshot("ZONE-01", 760.0, 1000.0, 760.0, 0.0, 2.0, 0.0, 18.0, 25.0, 0.1),
+                        new CoolingZoneSnapshot("ZONE-02", 0.0, 1000.0, 0.0, 0.0, 2.0, 0.0, 18.0, 18.0, 0.1)));
+        var operational = new DatacenterOperationalSnapshotProvider(createDatacenter()).snapshot(
+                createEnergySnapshot(), createTemperatureSnapshot(), createHealthSnapshot(), room);
+
+        assertThrows(IllegalStateException.class, operational::globalCoolingCapacityUtilization);
     }
 
     @Test
