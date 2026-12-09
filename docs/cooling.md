@@ -769,3 +769,54 @@ room plus rack consumption, independently of ROOM/EXTERNAL rejection. The
 specialized room `CoolingSnapshot` remains room-only for zone diagnostics.
 See [stage 6 thermal/electrical documentation](temperature.md#rack-snapshots-and-facility-electricity-stage-6)
 for energy units, reset requirements and unavailable-data behavior.
+
+## Global cooling capacity utilization
+
+`DatacenterOperationalSnapshot.globalCoolingCapacityUtilization()` and
+`DatacenterSimulationStepSnapshot.globalCoolingCapacityUtilization()` expose the
+same dimensionless fraction for a completed tick. Use it for the HVAC LOAD
+display and its historical chart. The metric measures the share of available
+thermal refrigeration capacity used. Equipment status, electrical consumption,
+and heat coverage are separate measurements.
+
+| Equipment | Used capacity (thermal watts) | Available capacity (thermal watts) |
+| --- | --- | --- |
+| Room | Sum of `CoolingZoneSnapshot.usedCoolingCapacityWatts()` across the room zones | Sum of `CoolingZoneSnapshot.availableCoolingCapacityWatts()` across those zones |
+| Dedicated rack | Sum of `RackCoolingUnitThermalSnapshot.actualCoolingPowerWatts()` at the final rack air temperatures | Sum of the enabled nominal capacities in `equipment().currentCoolingPowerWatts()` |
+
+The backend divides total used capacity by total available capacity. The room
+zones partition each enabled supply unit's capacity by its configured influence
+weights. Exhaust units contribute airflow and zero refrigeration capacity. In
+the standalone zone model, room utilization reflects modeled allocation, with
+used capacity limited by the lesser of zone heat load and allocated capacity.
+In the coupled model, used room capacity is the extraction of the room supply
+paths at the final mixed-room air temperature. Rack extraction is measured at
+the final rack air temperature. The two terms describe work at separate air
+nodes. Rack heat rejected to the room can increase the room supply's work, and
+both stages then consume some of their own capacity. Heat rejection, passive
+transfer, generated heat, and integrated tick energy do not enter the sum.
+When supplying both captures to the operational provider, use the room and
+rack outputs of the same coupled tick.
+
+`OptionalDouble.empty()` means both cooling captures are absent. One capture
+alone yields its own utilization. A present capture with zero total available
+capacity yields `OptionalDouble.of(0.0)`, for example when every unit is
+disabled. Disabled units contribute zero used and zero available capacity.
+Non-finite totals, total use above total available capacity, and room allocation
+above enabled capacity outside the influence-weight tolerance raise an
+`IllegalStateException`.
+Use the snapshots captured at tick completion so later equipment commands leave
+earlier readings intact.
+
+For a current `DatacenterOperationalSnapshot` and the existing
+`DatacenterSimulationHistory`, read the fraction directly. Each historical
+sample retains its tick even when the fraction is absent.
+
+```java
+record HvacSample(long tick, OptionalDouble utilization) {}
+
+OptionalDouble hvacLoad = currentOperationalSnapshot.globalCoolingCapacityUtilization();
+List<HvacSample> window = history.latest(120).stream()
+        .map(step -> new HvacSample(step.tickIndex(), step.globalCoolingCapacityUtilization()))
+        .toList();
+```
