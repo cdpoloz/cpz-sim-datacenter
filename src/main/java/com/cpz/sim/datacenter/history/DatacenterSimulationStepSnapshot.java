@@ -11,6 +11,7 @@ import com.cpz.sim.datacenter.snapshot.TemperatureSnapshot;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalDouble;
 
 /**
  * Complete immutable datacenter state captured after one simulation step.
@@ -55,13 +56,21 @@ public record DatacenterSimulationStepSnapshot(
         coolingSnapshot.ifPresent(snapshot -> Objects.requireNonNull(snapshot, "coolingSnapshot must not contain null"));
         validateSameTickIndex(energySnapshot, temperatureSnapshot, healthSnapshot, coolingSnapshot, operationalSnapshot);
         validateSameElapsedSeconds(energySnapshot, temperatureSnapshot, healthSnapshot, operationalSnapshot);
-        coupledThermalSnapshot.ifPresent(thermal -> {
+        if (coupledThermalSnapshot.isPresent()) {
+            var thermal = coupledThermalSnapshot.orElseThrow();
             if (!operationalSnapshot.roomAirSnapshot().equals(Optional.of(thermal.roomAir())))
                 throw new IllegalArgumentException("coupled ledger and operational room air must match");
             if (!operationalSnapshot.rackCoolingSnapshot().equals(thermal.rackCoolingSnapshot())
                     || !operationalSnapshot.facilityEnergySnapshot().equals(thermal.facilityEnergySnapshot()))
                 throw new IllegalArgumentException("coupled and operational rack/electrical captures must match");
-        });
+        }
+        if (coolingSnapshot.isPresent()) {
+            if (operationalSnapshot.roomCoolingSnapshot().isEmpty()) {
+                operationalSnapshot = new DatacenterOperationalSnapshot(operationalSnapshot, coolingSnapshot.orElseThrow());
+            } else if (!operationalSnapshot.roomCoolingSnapshot().equals(coolingSnapshot)) {
+                throw new IllegalArgumentException("step and operational room cooling captures must match");
+            }
+        }
     }
 
     /**
@@ -80,6 +89,11 @@ public record DatacenterSimulationStepSnapshot(
      */
     public double elapsedSeconds() {
         return operationalSnapshot.elapsedSeconds();
+    }
+
+    /** Returns the same tick's utilization exposed by the operational snapshot. */
+    public OptionalDouble globalCoolingCapacityUtilization() {
+        return operationalSnapshot.globalCoolingCapacityUtilization();
     }
 
     /**
