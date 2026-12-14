@@ -2,6 +2,8 @@ package com.cpz.sim.datacenter.config.validation;
 
 import com.cpz.sim.datacenter.config.definition.*;
 import com.cpz.sim.datacenter.model.HardwareStatus;
+import com.cpz.sim.datacenter.model.RackCode;
+import com.cpz.sim.datacenter.model.ServerLocation;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -217,7 +219,7 @@ public final class DatacenterConfigValidator {
     ) {
         if (servers == null) return;
         Set<String> knownModelCodes = collectKnownModelCodes(serverModels);
-        Set<String> locations = new HashSet<>();
+        Set<ServerLocation> locations = new HashSet<>();
         for (int i = 0; i < servers.size(); i++) {
             ServerDefinition server = servers.get(i);
             if (server == null) {
@@ -316,14 +318,39 @@ public final class DatacenterConfigValidator {
     private static void validateDuplicatedLocation(
             ServerDefinition server,
             ServerRackReference rackReference,
-            Set<String> locations,
+            Set<ServerLocation> locations,
             String context,
             List<String> errors
     ) {
-        if (isBlank(server.rackCode()) || isBlank(server.slot())) return;
-        if (rackReference == null) return;
-        String locationKey = rackReference.column() + "/" + server.rackCode() + "/" + server.slot();
-        if (!locations.add(locationKey)) errors.add("Duplicate server location: " + locationKey);
+        ServerLocation location = resolveValidatedLocation(server, rackReference);
+        if (location == null) return;
+        if (!locations.add(location)) errors.add("Duplicate server location: " + describeLocation(location));
+    }
+
+    /**
+     * Returns the physical identity of a server entry, or {@code null} when the
+     * entry is still too incomplete to build one.
+     *
+     * <p>Identity is the {@link ServerLocation} triple, never its textual
+     * rendering: the column, rack code and slot are opaque and may contain the
+     * {@code /} separator used by diagnostics, so {@code (A, B/C, D)} and
+     * {@code (A/B, C, D)} print the same text while being different positions.
+     *
+     * <p>The guard matters because validation accumulates every error instead of
+     * failing on the first one. A column may still be blank here: a rack declared
+     * without a column is reported by the layout checks but remains reachable
+     * through the legacy rack-code path, and {@link ServerLocation} would reject
+     * it. Such an entry is skipped so the surrounding checks keep reporting.
+     */
+    private static ServerLocation resolveValidatedLocation(ServerDefinition server, ServerRackReference rackReference) {
+        if (server == null || isBlank(server.rackCode()) || isBlank(server.slot())) return null;
+        if (rackReference == null || isBlank(rackReference.column())) return null;
+        return new ServerLocation(rackReference.column(), new RackCode(server.rackCode()), server.slot());
+    }
+
+    /** Renders a location for operator-facing diagnostics only; it is not an identity. */
+    private static String describeLocation(ServerLocation location) {
+        return location.column() + "/" + location.rackCode().value() + "/" + location.slot();
     }
 
     private static Set<String> collectKnownModelCodes(List<ServerModelDefinition> serverModels) {
@@ -790,21 +817,22 @@ public final class DatacenterConfigValidator {
     ) {
         if (cooling == null || cooling.zones() == null || servers == null) return;
         int[] installedServerCounts = new int[cooling.zones().size()];
-        Map<String, String> zoneByServerLocation = new HashMap<>();
+        Map<ServerLocation, String> zoneByServerLocation = new HashMap<>();
         for (ServerDefinition server : servers) {
-            if (server == null || isBlank(server.rackCode()) || isBlank(server.slot())) continue;
-            ServerRackReference rackReference = resolveServerRackReferenceForCooling(server, layout);
-            if (rackReference == null) continue;
+            if (server == null) continue;
+            ServerLocation location =
+                    resolveValidatedLocation(server, resolveServerRackReferenceForCooling(server, layout));
+            if (location == null) continue;
             for (int zoneIndex = 0; zoneIndex < cooling.zones().size(); zoneIndex++) {
                 CoolingZoneConfigDefinition zone = cooling.zones().get(zoneIndex);
                 if (!canValidateCoolingZoneMembership(zone, layout)) continue;
-                if (!zone.columns().contains(rackReference.column())) continue;
-                if (!zone.rackCodes().contains(server.rackCode())) continue;
+                if (!zone.columns().contains(location.column())) continue;
+                if (!zone.rackCodes().contains(location.rackCode().value())) continue;
                 installedServerCounts[zoneIndex]++;
-                String serverLocation = rackReference.column() + "/" + server.rackCode() + "/" + server.slot();
-                String previousZone = zoneByServerLocation.putIfAbsent(serverLocation, zone.code());
+                String previousZone = zoneByServerLocation.putIfAbsent(location, zone.code());
                 if (previousZone != null && !previousZone.equals(zone.code()))
-                    errors.add("Server location " + serverLocation + " belongs to multiple cooling zones: " + previousZone + " and " + zone.code());
+                    errors.add("Server location " + describeLocation(location)
+                            + " belongs to multiple cooling zones: " + previousZone + " and " + zone.code());
             }
         }
         for (int zoneIndex = 0; zoneIndex < cooling.zones().size(); zoneIndex++) {
