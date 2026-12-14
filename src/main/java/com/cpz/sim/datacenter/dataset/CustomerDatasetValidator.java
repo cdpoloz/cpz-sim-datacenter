@@ -84,10 +84,10 @@ public final class CustomerDatasetValidator {
                         error(issues, row, field, "Canonical rack identity is required");
                     if ("SERVER".equals(kind) && row.text("slot") == null && !sheet.getValue().get("slot").required())
                         error(issues, row, "slot", "Server slot is required");
-                    if (row.text("column") != null && row.text("rackCode") != null && binding != null) {
+                    if (usable(row.text("column")) && usable(row.text("rackCode")) && binding != null) {
                         RackLocation rack = new RackLocation(row.text("column"), new RackCode(row.text("rackCode")));
                         if (!racks.contains(rack)) error(issues, row, "rackCode", "Unknown rack location in installation");
-                        if ("SERVER".equals(kind) && row.text("slot") != null) {
+                        if ("SERVER".equals(kind) && usable(row.text("slot"))) {
                             Server server = servers.get(new ServerLocation(row.text("column"), row.text("rackCode"), row.text("slot")));
                             if (server == null) error(issues, row, "slot", "Unknown installed server");
                             else if (row.number("electricalPowerWatts") != null && row.number("electricalPowerWatts") > server.getConfig().maxPowerWatts())
@@ -97,7 +97,8 @@ public final class CustomerDatasetValidator {
                 }
                 if ("COOLING_UNIT".equals(kind)) {
                     for (String field : List.of("unitType", "unitCode")) if (row.text(field) == null) error(issues, row, field, "Cooling identity is required");
-                    if (binding != null && !binding.coolingUnitKeys().contains(row.text("unitType") + ":" + row.text("unitCode")))
+                    if (binding != null && usable(row.text("unitType")) && usable(row.text("unitCode"))
+                            && !binding.coolingUnitKeys().contains(row.text("unitType") + ":" + row.text("unitCode")))
                         error(issues, row, "unitCode", "Unknown cooling unit in installation binding");
                 }
                 if (mapping) {
@@ -172,6 +173,12 @@ public final class CustomerDatasetValidator {
         if (!(value instanceof String text) || !text.endsWith("Z")) return null;
         try { return Instant.parse(text); } catch (DateTimeException e) { return null; }
     }
+    /** Identity components are usable only when present and non-blank. The rack and server domain
+     * records reject blanks, so querying the installation with one would replace the reported format
+     * error with a domain failure; a cooling key built from one can only miss, adding a misleading
+     * second diagnostic. Either way the value itself is already diagnosed by the field rules.
+     */
+    private static boolean usable(String value) { return value != null && !value.isBlank(); }
     private static String identity(DatasetRow row) {
         // Length-prefixed components prevent collisions even with punctuation in opaque codes.
         StringBuilder key = new StringBuilder();

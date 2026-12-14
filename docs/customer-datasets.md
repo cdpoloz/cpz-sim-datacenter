@@ -50,6 +50,26 @@ power boundaries and incompatible EXHAUST fields. With a binding it additionally
 checks configuration identity/version, room, rack/server references, server
 maximum power and declared cooling-unit identities.
 
+The installation is only queried with usable identity components, that is,
+present and non-blank `column`, `rackCode` and, for servers, `slot`. A blank
+component is reported once as a field format error on its own sheet, row and
+field; no derived "unknown rack location"/"unknown installed server" issue is
+added, no domain identity exception interrupts the collection, and the remaining
+independent checks and later rows are still validated. When only `slot` is blank
+the rack reference is still verified. The XLSX loader imports blank text cells as
+absent values, so blank components only reach the validator from in-memory
+datasets; absent required components keep reporting `Required value is missing`.
+
+The same rule governs cooling: `coolingUnitKeys()` is consulted only when a
+binding is supplied and both `unitType` and `unitCode` are usable, so a blank,
+absent or non-textual component no longer adds a derived `Unknown cooling unit in
+installation binding` issue on top of its own format, absence or enum
+diagnostics. A blank `unitType` still reports `Unknown enum value` as well, and
+`Cooling identity is required` is unchanged. The looked-up key remains exactly
+`unitType:unitCode`, without trimming or case folding, so a well-formed identity
+that the installation does not declare, including one that differs only in
+spacing or case, is still reported against `unitCode`.
+
 ```java
 DatasetBinding binding = new DatasetBinding(
         "customer-room", "revision-1", "ROOM-01", datacenter,

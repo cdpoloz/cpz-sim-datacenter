@@ -9,6 +9,8 @@ import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.apache.poi.ss.usermodel.*;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import java.io.ByteArrayOutputStream;
 import java.nio.file.*;
 import java.time.*;
@@ -50,6 +52,45 @@ class CustomerDatasetTest {
     static boolean error(List<DatasetIssue> issues, String field) {
         return issues.stream().anyMatch(i -> i.severity() == DatasetIssue.Severity.ERROR && i.field().equals(field));
     }
+    static final String BLANK_TEXT = "Expected non-blank text";
+    static List<String> errors(List<DatasetIssue> issues, String sheet, int row, String field) {
+        return issues.stream().filter(i -> i.severity() == DatasetIssue.Severity.ERROR && i.sheet().equals(sheet)
+                && i.excelRow() == row && i.field().equals(field)).map(DatasetIssue::message).toList();
+    }
+    static long errorCount(List<DatasetIssue> issues) {
+        return issues.stream().filter(i -> i.severity() == DatasetIssue.Severity.ERROR).count();
+    }
+    static List<DatasetIssue> validateSheet(String sheet, DatasetRow row) {
+        return validateSheet(sheet, binding(), row);
+    }
+    static List<DatasetIssue> validateSheet(String sheet, DatasetBinding bound, DatasetRow... rows) {
+        return new CustomerDatasetValidator().validate(new CustomerDataset(metadata(), Map.of(sheet, List.of(rows))), bound);
+    }
+    static final String UNKNOWN_COOLING = "Unknown cooling unit in installation binding";
+    static DatasetBinding coolingBinding() {
+        return new DatasetBinding("config", "v1", "ROOM", binding().datacenter(), Set.of("SUPPLY:supply", "EXHAUST:exhaust"));
+    }
+    static DatasetRow coolingSample(int row, Object unitType, Object unitCode) {
+        Map<String, Object> values = new LinkedHashMap<>();
+        values.put("timestampUtc", START.toString()); values.put("roomCode", "ROOM");
+        values.put("unitType", unitType); values.put("unitCode", unitCode); values.put("isEnabled", true);
+        values.put("sampleKind", "INSTANTANEOUS"); values.put("quality", "VALID"); values.put("provenance", "MEASURED");
+        return new DatasetRow("CoolingSamples", row, values);
+    }
+    static DatasetRow coolingMapping(int row, Object unitType, Object unitCode) {
+        return mapping(row, "COOLING_UNIT", Map.of("unitType", unitType, "unitCode", unitCode));
+    }
+    static DatasetRow rackSample(int row) {
+        return new DatasetRow("RackSamples", row, Map.of("timestampUtc", START.toString(), "roomCode", "ROOM",
+                "column", "C01", "rackCode", "R01", "inletAirTemperatureCelsius", 22.,
+                "sampleKind", "INSTANTANEOUS", "quality", "VALID", "provenance", "MEASURED"));
+    }
+    static DatasetRow mapping(int row, String entityType, Map<String, Object> identity) {
+        Map<String, Object> values = new LinkedHashMap<>(Map.of("entityType", entityType,
+                "sourceEntityId", "source-" + entityType, "roomCode", "ROOM"));
+        values.putAll(identity);
+        return new DatasetRow("EntityMapping", row, values);
+    }
     @Test void acceptsIndependentMetricsAndKeepsSourceImmutable() {
         var row = sample(7, START, .25, 180);
         assertTrue(validate(row).isEmpty());
@@ -69,6 +110,159 @@ class CustomerDatasetTest {
         assertTrue(error(validate(row, row), "timestampUtc"));
         assertTrue(error(validate(with(row, "slot", "unknown")), "slot"));
         assertTrue(error(validate(with(row, "column", "C02")), "rackCode"));
+    }
+    @ParameterizedTest @ValueSource(strings = {"", "   ", "\t"})
+    void blankIdentityComponentsAreReportedOnceWithoutQueryingTheInstallation(String blank) {
+        var server = sample(7, START, .25, 180);
+        for (String field : List.of("column", "rackCode", "slot")) {
+            var issues = validate(with(server, field, blank));
+            assertEquals(List.of(BLANK_TEXT), errors(issues, "ServerSamples", 7, field));
+            assertEquals(1, issues.size(), () -> field + " -> " + issues);
+        }
+        for (String field : List.of("column", "rackCode")) {
+            var issues = validateSheet("RackSamples", with(rackSample(7), field, blank));
+            assertEquals(List.of(BLANK_TEXT), errors(issues, "RackSamples", 7, field));
+            assertEquals(1, issues.size(), () -> field + " -> " + issues);
+        }
+        var rackMapping = mapping(7, "RACK", Map.of("column", "C01", "rackCode", "R01"));
+        for (String field : List.of("column", "rackCode")) {
+            var issues = validateSheet("EntityMapping", with(rackMapping, field, blank));
+            assertEquals(List.of(BLANK_TEXT), errors(issues, "EntityMapping", 7, field));
+            assertEquals(1, issues.size(), () -> field + " -> " + issues);
+        }
+        var serverMapping = mapping(7, "SERVER", Map.of("column", "C01", "rackCode", "R01", "slot", "S01"));
+        for (String field : List.of("column", "rackCode", "slot")) {
+            var issues = validateSheet("EntityMapping", with(serverMapping, field, blank));
+            assertEquals(List.of(BLANK_TEXT), errors(issues, "EntityMapping", 7, field));
+            assertEquals(1, issues.size(), () -> field + " -> " + issues);
+        }
+        // A blank slot alone still leaves the independent rack check in place.
+        var unknownRack = with(with(server, "column", "C02"), "slot", blank);
+        assertEquals(List.of("Unknown rack location in installation"), errors(validate(unknownRack), "ServerSamples", 7, "rackCode"));
+        assertEquals(List.of(BLANK_TEXT), errors(validate(unknownRack), "ServerSamples", 7, "slot"));
+    }
+    @ParameterizedTest @ValueSource(strings = {"", "   ", "\t"})
+    void blankIdentityComponentsAreDiagnosedWithoutABinding(String blank) {
+        var server = sample(7, START, .25, 180);
+        for (String field : List.of("column", "rackCode", "slot")) {
+            var issues = new CustomerDatasetValidator().validate(dataset(with(server, field, blank)), null);
+            assertEquals(List.of(BLANK_TEXT), errors(issues, "ServerSamples", 7, field));
+            assertEquals(1, errorCount(issues), () -> field + " -> " + issues);
+        }
+    }
+    @Test void absentAndNonTextIdentitiesKeepTheirOwnDiagnostics() {
+        var server = sample(7, START, .25, 180);
+        for (String field : List.of("column", "rackCode", "slot")) {
+            var absent = validate(with(server, field, null));
+            assertEquals(List.of("Required value is missing"), errors(absent, "ServerSamples", 7, field));
+            assertEquals(1, absent.size(), () -> field + " -> " + absent);
+            var typed = validate(with(server, field, 1.));
+            assertEquals(List.of(BLANK_TEXT), errors(typed, "ServerSamples", 7, field));
+            assertEquals(1, typed.size(), () -> field + " -> " + typed);
+        }
+        var rackMapping = mapping(7, "RACK", Map.of("column", "C01", "rackCode", "R01"));
+        for (String field : List.of("column", "rackCode"))
+            assertEquals(List.of("Canonical rack identity is required"),
+                    errors(validateSheet("EntityMapping", with(rackMapping, field, null)), "EntityMapping", 7, field));
+        var serverMapping = mapping(7, "SERVER", Map.of("column", "C01", "rackCode", "R01", "slot", "S01"));
+        assertEquals(List.of("Server slot is required"),
+                errors(validateSheet("EntityMapping", with(serverMapping, "slot", null)), "EntityMapping", 7, "slot"));
+    }
+    @Test void collectsIndependentErrorsInLaterRowsWithoutDerivedNoise() {
+        var blankSlot = with(sample(7, START, .25, 180), "slot", "   ");
+        var laterRow = with(sample(8, START.plusSeconds(900), .2, 150), "utilizationFraction", "0.2");
+        var issues = validate(blankSlot, laterRow);
+        assertEquals(List.of(BLANK_TEXT), errors(issues, "ServerSamples", 7, "slot"));
+        assertEquals(List.of("Expected a finite native number; numeric text is not accepted"),
+                errors(issues, "ServerSamples", 8, "utilizationFraction"));
+        assertEquals(2, issues.size(), () -> issues.toString());
+        assertTrue(issues.stream().noneMatch(i -> i.message().startsWith("Unknown")), () -> issues.toString());
+        assertEquals("   ", blankSlot.text("slot"));
+    }
+    @Test void wellFormedUnknownLocationsAreStillReported() {
+        var server = sample(7, START, .25, 180);
+        assertEquals(List.of("Unknown installed server"), errors(validate(with(server, "slot", "S99")), "ServerSamples", 7, "slot"));
+        assertEquals(List.of("Unknown rack location in installation"), errors(validate(with(server, "rackCode", "R99")), "ServerSamples", 7, "rackCode"));
+        assertTrue(validate(server).isEmpty());
+    }
+    @ParameterizedTest @ValueSource(strings = {"", "   ", "\t"})
+    void blankCoolingIdentityIsReportedOnceWithoutQueryingTheInstallation(String blank) {
+        var bound = coolingBinding();
+        var blankCode = validateSheet("CoolingSamples", bound, coolingSample(7, "SUPPLY", blank));
+        assertEquals(List.of(BLANK_TEXT), errors(blankCode, "CoolingSamples", 7, "unitCode"));
+        assertEquals(1, blankCode.size(), () -> blankCode.toString());
+        // A blank unit type keeps its own enum diagnostic; only the installation lookup is skipped.
+        var blankType = validateSheet("CoolingSamples", bound, coolingSample(7, blank, "supply"));
+        assertEquals(List.of(BLANK_TEXT, "Unknown enum value"), errors(blankType, "CoolingSamples", 7, "unitType"));
+        assertEquals(2, blankType.size(), () -> blankType.toString());
+        var mappedCode = validateSheet("EntityMapping", bound, coolingMapping(7, "SUPPLY", blank));
+        assertEquals(List.of(BLANK_TEXT), errors(mappedCode, "EntityMapping", 7, "unitCode"));
+        assertEquals(1, mappedCode.size(), () -> mappedCode.toString());
+        var mappedType = validateSheet("EntityMapping", bound, coolingMapping(7, blank, "supply"));
+        assertEquals(List.of(BLANK_TEXT, "Unknown enum value"), errors(mappedType, "EntityMapping", 7, "unitType"));
+        assertEquals(2, mappedType.size(), () -> mappedType.toString());
+        for (var issues : List.of(blankCode, blankType, mappedCode, mappedType))
+            assertTrue(issues.stream().noneMatch(i -> i.message().equals(UNKNOWN_COOLING)), () -> issues.toString());
+        for (var row : List.of(coolingSample(7, "SUPPLY", blank), coolingMapping(7, "SUPPLY", blank)))
+            assertEquals(blank, row.text("unitCode"));
+    }
+    @ParameterizedTest @ValueSource(strings = {"", "   ", "\t"})
+    void blankCoolingIdentityIsDiagnosedWithoutABinding(String blank) {
+        for (Object[] probe : List.of(new Object[]{"unitCode", coolingSample(7, "SUPPLY", blank), List.of(BLANK_TEXT)},
+                new Object[]{"unitType", coolingSample(7, blank, "supply"), List.of(BLANK_TEXT, "Unknown enum value")})) {
+            var issues = new CustomerDatasetValidator().validate(
+                    new CustomerDataset(metadata(), Map.of("CoolingSamples", List.of((DatasetRow) probe[1]))), null);
+            assertEquals(probe[2], errors(issues, "CoolingSamples", 7, (String) probe[0]));
+            assertEquals(((List<?>) probe[2]).size(), errorCount(issues), () -> issues.toString());
+            assertTrue(issues.stream().noneMatch(i -> i.message().equals(UNKNOWN_COOLING)), () -> issues.toString());
+        }
+    }
+    @Test void absentAndNonTextCoolingIdentitiesKeepTheirOwnDiagnostics() {
+        var bound = coolingBinding();
+        for (String field : List.of("unitType", "unitCode")) {
+            var issues = validateSheet("CoolingSamples", bound, with(coolingSample(7, "SUPPLY", "supply"), field, null));
+            assertEquals(List.of("Required value is missing", "Cooling identity is required"), errors(issues, "CoolingSamples", 7, field));
+            assertEquals(2, issues.size(), () -> field + " -> " + issues);
+            var mapped = validateSheet("EntityMapping", bound, with(coolingMapping(7, "SUPPLY", "supply"), field, null));
+            assertEquals(List.of("Cooling identity is required"), errors(mapped, "EntityMapping", 7, field));
+            assertEquals(1, mapped.size(), () -> field + " -> " + mapped);
+            for (var collected : List.of(issues, mapped))
+                assertTrue(collected.stream().noneMatch(i -> i.message().equals(UNKNOWN_COOLING)), () -> collected.toString());
+        }
+        var numericType = validateSheet("CoolingSamples", bound, coolingSample(7, 1., "supply"));
+        assertEquals(List.of(BLANK_TEXT, "Unknown enum value", "Cooling identity is required"), errors(numericType, "CoolingSamples", 7, "unitType"));
+        assertEquals(3, numericType.size(), () -> numericType.toString());
+        var numericCode = validateSheet("CoolingSamples", bound, coolingSample(7, "SUPPLY", 1.));
+        assertEquals(List.of(BLANK_TEXT, "Cooling identity is required"), errors(numericCode, "CoolingSamples", 7, "unitCode"));
+        assertEquals(2, numericCode.size(), () -> numericCode.toString());
+        for (var issues : List.of(numericType, numericCode))
+            assertTrue(issues.stream().noneMatch(i -> i.message().equals(UNKNOWN_COOLING)), () -> issues.toString());
+    }
+    @Test void knownCoolingUnitsPassAndWellFormedUnknownKeysAreStillReported() {
+        var bound = coolingBinding();
+        assertTrue(validateSheet("CoolingSamples", bound, coolingSample(7, "SUPPLY", "supply")).isEmpty());
+        assertTrue(validateSheet("CoolingSamples", bound, coolingSample(7, "EXHAUST", "exhaust")).isEmpty());
+        assertTrue(validateSheet("EntityMapping", bound, coolingMapping(7, "EXHAUST", "exhaust")).isEmpty());
+        // The looked-up key stays exactly unitType:unitCode, without trimming or case folding.
+        for (Object code : List.of("other", "SUPPLY", " supply ", "supply ")) {
+            var issues = validateSheet("CoolingSamples", bound, coolingSample(7, "SUPPLY", code));
+            assertEquals(List.of(UNKNOWN_COOLING), errors(issues, "CoolingSamples", 7, "unitCode"), () -> code + " -> " + issues);
+            assertEquals(1, issues.size(), () -> code + " -> " + issues);
+        }
+        var crossed = validateSheet("CoolingSamples", bound, coolingSample(7, "RACK", "supply"));
+        assertEquals(List.of(UNKNOWN_COOLING), errors(crossed, "CoolingSamples", 7, "unitCode"));
+        assertEquals(List.of(UNKNOWN_COOLING), errors(validateSheet("EntityMapping", bound, coolingMapping(7, "SUPPLY", "other")), "EntityMapping", 7, "unitCode"));
+    }
+    @Test void collectsIndependentCoolingErrorsInLaterRowsWithoutDerivedNoise() {
+        var blankCode = with(coolingSample(7, "SUPPLY", "supply"), "unitCode", "   ");
+        var later = with(coolingSample(8, "EXHAUST", "exhaust"), "airflowCubicMetersPerSecond", "1.5");
+        var issues = validateSheet("CoolingSamples", coolingBinding(), blankCode, later);
+        assertEquals(List.of(BLANK_TEXT), errors(issues, "CoolingSamples", 7, "unitCode"));
+        assertEquals(List.of("Expected a finite native number; numeric text is not accepted"),
+                errors(issues, "CoolingSamples", 8, "airflowCubicMetersPerSecond"));
+        assertEquals(2, issues.size(), () -> issues.toString());
+        assertTrue(issues.stream().noneMatch(i -> i.message().equals(UNKNOWN_COOLING)), () -> issues.toString());
+        assertEquals("   ", blankCode.text("unitCode"));
     }
     @Test void checksNativeTypesRangesAndUtc() {
         var row = sample(7, START, .2, 150);

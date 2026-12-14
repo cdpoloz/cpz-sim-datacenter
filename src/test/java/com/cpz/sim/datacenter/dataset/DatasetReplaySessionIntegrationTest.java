@@ -180,6 +180,24 @@ class DatasetReplaySessionIntegrationTest {
         assertEquals(.25, frame.servers().getFirst().resultUtilizationFraction());
     }
 
+    @Test void blankIdentityInMemoryFailsAsStructuredDiagnosticsBeforeAnyStep() {
+        var blankSlot = changedFirst("slot", "   ");
+        var failure = assertThrows(DatasetReplayException.class,
+                () -> prepare(blankSlot, plan(DatacenterDataInputMode.UTILIZATION_DRIVEN)));
+        assertEquals(DATASET_DIAGNOSTICS, failure.kind());
+        assertNull(failure.getCause(), "No domain identity exception may escape preparation");
+        assertTrue(failure.serverLocation().isEmpty()); assertTrue(failure.replayUtc().isEmpty());
+        var slotIssues = failure.diagnostics().stream()
+                .filter(i -> i.sheet().equals("ServerSamples") && i.excelRow() == 7 && i.field().equals("slot")).toList();
+        assertEquals(List.of(DatasetIssue.Severity.ERROR), slotIssues.stream().map(DatasetIssue::severity).distinct().toList());
+        assertTrue(slotIssues.stream().anyMatch(i -> i.message().equals("Expected non-blank text")), () -> slotIssues.toString());
+        assertTrue(failure.diagnostics().stream().noneMatch(i -> i.message().startsWith("Unknown")), () -> failure.diagnostics().toString());
+        assertEquals("   ", blankSlot.rows("ServerSamples").getFirst().text("slot"));
+        var clean = session();
+        assertEquals(DatasetReplaySession.State.PREPARED, clean.state());
+        assertEquals(0, clean.completedPoints());
+    }
+
     @Test void bindingMismatchAndIntervalMeaningAreStructured() {
         var mismatch = assertThrows(DatasetReplayException.class, () -> DatasetReplaySession.prepare(configuration, dataset,
                 "wrong", "2", plan(DatacenterDataInputMode.POWER_DRIVEN)));
