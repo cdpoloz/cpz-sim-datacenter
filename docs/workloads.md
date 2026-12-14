@@ -107,11 +107,19 @@ WorkloadSource workload = new ScaledWorkloadSource(base, factorProvider);
 WorkloadSystem workloadSystem = new WorkloadSystem(datacenter, workload);
 ```
 
-`WorkloadFactorProviderFactory` creates factors by server code. The code is derived
-as `<column>-<rackCode>-<slot>`, for example `C01-R01-S01` or
-`C01-RACK-A01-R01-GPU-A`. This avoids collisions when the same rack code and slot
-text appear in different columns. The slot portion is the exact opaque slot code
-declared by the rack.
+`WorkloadFactorProviderFactory` indexes factors by `ServerLocation`, the triple
+`column + rackCode + slot`, resolved with `ServerDefinitionLocationResolver`. A
+definition that omits `column` is accepted only when its rack code exists in
+exactly one column. Lookup uses `Server.getLocation()`, so every installed
+position keeps its own factor even when two positions render the same
+`ServerLocation.code()`, such as `(A, B-C, D)` and `(A-B, C, D)`, which both
+print `A-B-C-D`. The slot portion is the exact opaque slot code declared by the
+rack.
+
+`MapServerWorkloadFactorProvider` keeps the older textual contract for callers
+that already hold factors keyed by code. Two colliding positions share one entry
+there, so prefer `ServerLocationWorkloadFactorProvider` whenever the physical
+locations are known.
 
 ## OFFLINE and Power
 

@@ -2,10 +2,27 @@ package com.cpz.sim.datacenter.workload;
 
 import com.cpz.sim.datacenter.model.Server;
 
+import com.cpz.sim.datacenter.model.ServerLocation;
+
 import java.util.Map;
 import java.util.Objects;
 
 /**
+ * Supplies the per-server workload factor indexed by the textual server code.
+ *
+ * <p><strong>Limitation.</strong> {@link ServerLocation#code()} is a
+ * presentation value, not an identity: two different installed positions can
+ * render the same text, for example {@code (A, B-C, D)} and {@code (A-B, C, D)}.
+ * Such servers share one entry of this map and therefore one factor, and the
+ * caller that builds the map silently keeps a single value for both. This
+ * behavior is preserved for existing clients that already hold factors keyed by
+ * code.
+ *
+ * <p>Configuration-driven code builds factors with
+ * {@link com.cpz.sim.datacenter.factory.WorkloadFactorProviderFactory}, which
+ * uses {@link ServerLocationWorkloadFactorProvider} and is unambiguous. Prefer
+ * that provider whenever the physical locations are known.
+ *
  * @author CPZ
  */
 public final class MapServerWorkloadFactorProvider implements ServerWorkloadFactorProvider {

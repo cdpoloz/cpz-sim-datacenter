@@ -51,6 +51,13 @@ public final class ServerDefinitionLocationResolver {
         return resolvedColumn;
     }
 
+    /**
+     * Returns the textual server code of the resolved location.
+     *
+     * <p>The code is a presentation value: two different installed positions can
+     * render the same text. Use {@link #resolve(DatacenterDefinition, ServerDefinition)}
+     * whenever the result is used as an identity.
+     */
     public static String serverCode(DatacenterDefinition definition, ServerDefinition serverDefinition) {
         return resolve(definition, serverDefinition).code();
     }

@@ -626,6 +626,9 @@ WorkloadSource workload = new ScaledWorkloadSource(base, factors);
 `workloadFactor` can be greater than `1.0`. `ScaledWorkloadSource` multiplies the
 base utilization by the factor and clamps the result to `[0, 1]`.
 
+Factors are indexed by `ServerLocation`, so each installed position keeps its own
+value. See [Workloads](workloads.md).
+
 ## Small Complete Example
 
 ```json

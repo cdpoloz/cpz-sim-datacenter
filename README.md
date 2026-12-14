@@ -78,6 +78,9 @@ Important rules:
   current utilization and temperature using configured thresholds.
 - `OFFLINE` has priority and is never overwritten by `ServerHealthSystem`.
 - `workloadFactor` can be greater than `1.0`; the final utilization produced by `ScaledWorkloadSource` is clamped to `[0, 1]`.
+- `WorkloadFactorProviderFactory` indexes `workloadFactor` by `ServerLocation`, so
+  each installed position keeps its own factor even when two positions render the
+  same server code.
 - If the top-level JSON omits `cooling`, `CoolingConfigurationFactory.create(...)` returns `Optional.empty()`.
 - If the top-level JSON omits `dataInputMode`, the definition defaults to
   `UTILIZATION_DRIVEN`.
