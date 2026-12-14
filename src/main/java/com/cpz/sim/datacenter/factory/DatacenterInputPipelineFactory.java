@@ -72,7 +72,34 @@ public final class DatacenterInputPipelineFactory {
             ServerPowerInputSource serverPowerInputSource,
             CoupledRoomTemperatureSystem coupledRoomSystem
     ) {
+        return createInputSystems(definition, datacenter, temperatureSystem, temperatureSystemOptions,
+                workloadSource, serverPowerInputSource, coupledRoomSystem, null);
+    }
+
+    /**
+     * Shared selection and ordering, with an optional cooling coordination stage.
+     *
+     * <p>The stage runs after the authoritative input of the tick and immediately before the
+     * thermal update, which is where a route whose thermal reference comes from a cooling capture
+     * must publish it. A mode without a separate thermal update runs the stage last, after the
+     * observed telemetry it must not overwrite. The coupled room system captures its own cooling,
+     * so combining it with an external stage is rejected rather than coordinated twice.</p>
+     *
+     * @param coolingCoordinationStage interleaved cooling stage, or {@code null} for none
+     */
+    List<Simulatable> createInputSystems(
+            DatacenterDefinition definition,
+            Datacenter datacenter,
+            TemperatureSystem temperatureSystem,
+            TemperatureSystemOptions temperatureSystemOptions,
+            WorkloadSource workloadSource,
+            ServerPowerInputSource serverPowerInputSource,
+            CoupledRoomTemperatureSystem coupledRoomSystem,
+            Simulatable coolingCoordinationStage
+    ) {
         validator.validate(definition);
+        if (coupledRoomSystem != null && coolingCoordinationStage != null)
+            throw new IllegalArgumentException("the coupled room system already captures cooling; no external stage is admitted");
         Objects.requireNonNull(datacenter, "datacenter must not be null");
         Objects.requireNonNull(temperatureSystem, "temperatureSystem must not be null");
         Objects.requireNonNull(temperatureSystemOptions, "temperatureSystemOptions must not be null");
@@ -96,11 +123,13 @@ public final class DatacenterInputPipelineFactory {
                 Objects.requireNonNull(workloadSource, "workloadSource must not be null for UTILIZATION_DRIVEN");
                 systems.add(new WorkloadSystem(datacenter, workloadSource));
                 systems.add(new PowerConsumptionSystem(datacenter));
+                if (coolingCoordinationStage != null) systems.add(coolingCoordinationStage);
                 systems.add(thermalSystem);
             }
             case POWER_DRIVEN -> {
                 Objects.requireNonNull(serverPowerInputSource, "serverPowerInputSource must not be null for POWER_DRIVEN");
                 systems.add(new PowerInputSystem(datacenter, serverPowerInputSource));
+                if (coolingCoordinationStage != null) systems.add(coolingCoordinationStage);
                 systems.add(thermalSystem);
             }
             case TEMPERATURE_DRIVEN -> {
@@ -112,6 +141,7 @@ public final class DatacenterInputPipelineFactory {
                         rackTemperatureInputSource,
                         temperatureSystemOptions
                 ));
+                if (coolingCoordinationStage != null) systems.add(coolingCoordinationStage);
             }
         }
         return List.copyOf(systems);

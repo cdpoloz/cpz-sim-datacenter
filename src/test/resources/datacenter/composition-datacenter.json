@@ -1,0 +1,255 @@
+{
+  "name": "Composition test datacenter - synthetic, not manufacturer specifications",
+  "dataInputMode": "UTILIZATION_DRIVEN",
+  "powerInputGranularity": "SERVER",
+  "temperatureInputGranularity": "RACK",
+  "roomAirTemperature": {
+    "initialTemperatureCelsius": 24.0,
+    "environmentTemperatureCelsius": 24.0,
+    "effectiveThermalCapacityJoulesPerCelsius": 2000000.0,
+    "environmentHeatTransferWattsPerCelsius": 100.0
+  },
+  "rackCooling": {
+    "airDensityKilogramsPerCubicMeter": 1.204,
+    "airSpecificHeatJoulesPerKilogramKelvin": 1005.0,
+    "units": [
+      {
+        "code": "RACK-COOLING-C01-R01",
+        "column": "C01",
+        "rackCode": "R01",
+        "initialAirTemperatureCelsius": 24.0,
+        "effectiveAirThermalCapacityJoulesPerCelsius": 10000.0,
+        "roomHeatTransferWattsPerCelsius": 50.0,
+        "ratedAirflowCubicMetersPerSecond": 0.3,
+        "ratedCoolingCapacityWatts": 4000.0,
+        "supplyAirTemperatureCelsius": 18.0,
+        "ratedElectricalPowerWatts": 1000.0,
+        "heatRejectionDestination": "ROOM",
+        "initiallyEnabled": true
+      }
+    ]
+  },
+  "layout": {
+    "room": {
+      "code": "ROOM-01",
+      "name": "Composition test room"
+    },
+    "hotAisles": [
+      {
+        "code": "HA01",
+        "columns": [
+          "C01"
+        ]
+      },
+      {
+        "code": "HA02",
+        "columns": [
+          "C02"
+        ]
+      }
+    ],
+    "racks": [
+      {
+        "code": "R01",
+        "column": "C01",
+        "row": "ROW-R01",
+        "slots": [
+          "S01",
+          "S02"
+        ]
+      },
+      {
+        "code": "R02",
+        "column": "C01",
+        "row": "ROW-R02",
+        "slots": [
+          "S01",
+          "S02"
+        ]
+      },
+      {
+        "code": "R03",
+        "column": "C02",
+        "row": "ROW-R03",
+        "slots": [
+          "S01",
+          "S02"
+        ]
+      },
+      {
+        "code": "R04",
+        "column": "C02",
+        "row": "ROW-R04",
+        "slots": [
+          "S01",
+          "S02"
+        ]
+      }
+    ]
+  },
+  "serverModels": [
+    {
+      "modelCode": "SRV-COMPOSITION-001",
+      "manufacturer": "CPZ",
+      "model": "Illustrative 100-300W composition server",
+      "idlePowerWatts": 100,
+      "maxPowerWatts": 300,
+      "thermalCapacityJoulesPerCelsius": 12000,
+      "heatDissipationWattsPerCelsius": 12,
+      "thermalProtection": {
+        "enabled": true,
+        "throttleTemperatureCelsius": 90,
+        "throttleRecoveryTemperatureCelsius": 85,
+        "throttledMaxUtilization": 0.4,
+        "shutdownTemperatureCelsius": 105,
+        "restartTemperatureCelsius": 70,
+        "minimumShutdownSeconds": 120,
+        "restartPolicy": "MANUAL",
+        "shutdownPowerWatts": 5
+      }
+    }
+  ],
+  "servers": [
+    {
+      "column": "C01",
+      "rackCode": "R01",
+      "slot": "S01",
+      "modelCode": "SRV-COMPOSITION-001",
+      "status": "OK",
+      "role": "GENERAL_PURPOSE"
+    },
+    {
+      "column": "C01",
+      "rackCode": "R01",
+      "slot": "S02",
+      "modelCode": "SRV-COMPOSITION-001",
+      "status": "OK",
+      "role": "GENERAL_PURPOSE"
+    },
+    {
+      "column": "C01",
+      "rackCode": "R02",
+      "slot": "S01",
+      "modelCode": "SRV-COMPOSITION-001",
+      "status": "OK",
+      "role": "GENERAL_PURPOSE"
+    },
+    {
+      "column": "C01",
+      "rackCode": "R02",
+      "slot": "S02",
+      "modelCode": "SRV-COMPOSITION-001",
+      "status": "OK",
+      "role": "GENERAL_PURPOSE"
+    },
+    {
+      "column": "C02",
+      "rackCode": "R03",
+      "slot": "S01",
+      "modelCode": "SRV-COMPOSITION-001",
+      "status": "OK",
+      "role": "GENERAL_PURPOSE"
+    },
+    {
+      "column": "C02",
+      "rackCode": "R03",
+      "slot": "S02",
+      "modelCode": "SRV-COMPOSITION-001",
+      "status": "OK",
+      "role": "GENERAL_PURPOSE"
+    },
+    {
+      "column": "C02",
+      "rackCode": "R04",
+      "slot": "S01",
+      "modelCode": "SRV-COMPOSITION-001",
+      "status": "OK",
+      "role": "GENERAL_PURPOSE"
+    },
+    {
+      "column": "C02",
+      "rackCode": "R04",
+      "slot": "S02",
+      "modelCode": "SRV-COMPOSITION-001",
+      "status": "OK",
+      "role": "GENERAL_PURPOSE"
+    }
+  ],
+  "temperature": {
+    "ambientTemperatureCelsius": 24.0,
+    "defaultInitialTemperatureCelsius": 30.0,
+    "thermalCapacityJoulesPerCelsius": 12000.0,
+    "heatDissipationWattsPerCelsius": 12.0
+  },
+  "cooling": {
+    "zones": [
+      {
+        "code": "ZONE-C01",
+        "columns": [
+          "C01"
+        ],
+        "rackCodes": [
+          "R01",
+          "R02"
+        ]
+      },
+      {
+        "code": "ZONE-C02",
+        "columns": [
+          "C02"
+        ],
+        "rackCodes": [
+          "R03",
+          "R04"
+        ]
+      }
+    ],
+    "supplyUnits": [
+      {
+        "code": "SUPPLY-01",
+        "ratedAirflowCubicMetersPerSecond": 2.0,
+        "ratedElectricalPowerWatts": 4000.0,
+        "ratedCoolingCapacityWatts": 20000.0,
+        "supplyAirTemperatureCelsius": 18.0,
+        "influences": [
+          {
+            "zoneCode": "ZONE-C01",
+            "weight": 0.5
+          },
+          {
+            "zoneCode": "ZONE-C02",
+            "weight": 0.5
+          }
+        ],
+        "initiallyEnabled": false
+      }
+    ],
+    "exhaustUnits": [
+      {
+        "code": "EXHAUST-01",
+        "ratedAirflowCubicMetersPerSecond": 2.0,
+        "ratedElectricalPowerWatts": 1000.0,
+        "influences": [
+          {
+            "zoneCode": "ZONE-C01",
+            "weight": 0.5
+          },
+          {
+            "zoneCode": "ZONE-C02",
+            "weight": 0.5
+          }
+        ],
+        "initiallyEnabled": false
+      }
+    ],
+    "options": {
+      "airDensityKilogramsPerCubicMeter": 1.204,
+      "airSpecificHeatJoulesPerKilogramKelvin": 1005.0,
+      "initialInletAirTemperatureCelsius": 24.0,
+      "maximumRecirculationFraction": 0.95,
+      "residualRecirculationFraction": 0.1,
+      "effectiveZoneAirVolumeCubicMeters": 1000.0,
+      "recirculationResponseTimeSeconds": 300.0
+    }
+  }
+}
