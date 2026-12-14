@@ -273,6 +273,25 @@ This controls how strongly the server exchanges heat with the ambient reference.
 - in global `TemperatureSystemOptions`, `0.0` disables that dissipation term
 - a model-specific value must be greater than zero
 
+## Thermal State Lookup
+
+`TemperatureSystem` stores one `ServerThermalState` per `ServerLocation`, so two
+installed positions that render the same `ServerLocation.code()` keep
+independent temperatures.
+
+| Accessor | Unknown | Ambiguous code |
+| --- | --- | --- |
+| `getThermalState(String serverCode)` | returns `null` | `IllegalArgumentException` |
+| `setTemperatureCelsius(String serverCode, double)` | `IllegalArgumentException` | `IllegalArgumentException`, no state written |
+| `getThermalStateAt(ServerLocation)` | returns `null` | not applicable |
+| `setTemperatureCelsiusAt(ServerLocation, double)` | `IllegalArgumentException` | not applicable |
+
+A code is ambiguous when more than one installed server produces it. The
+location-based accessors are the unambiguous path and should be preferred
+whenever the caller already knows the `ServerLocation`; equal locations resolve
+to the same state. `getThermalStatesByLocation()` exposes the whole store keyed
+by location. Blank codes and non-finite temperatures are rejected as before.
+
 ## Effective Properties per Server Model
 
 `TemperatureSystem` is the layer that knows both the installed `Server` and the

@@ -50,7 +50,7 @@ public final class TemperatureSnapshotProvider {
     }
 
     private ServerTemperatureSnapshot captureServer(Server server) {
-        ServerThermalState state = temperatureSystem.getThermalState(server.getCode());
+        ServerThermalState state = temperatureSystem.getThermalStateAt(server.getLocation());
         double temperatureCelsius = state != null
                 ? state.getTemperatureCelsius()
                 : options.defaultInitialTemperatureCelsius();

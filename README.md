@@ -61,6 +61,10 @@ Important rules:
 - An empty rack represents physical infrastructure with no installed server.
 - An `OFFLINE` server represents an installed server that is powered off or not operational.
 - Rack identity is `column + rackCode`; server identity is `column + rackCode + slot`.
+- `ServerLocation.code()` is a presentation value. Two different installed
+  positions can render the same text, so per-server thermal and health state is
+  keyed by `ServerLocation`. Code-based lookups still work for unique codes and
+  reject an ambiguous one.
 - Cooling zone membership is resolved from installed servers whose locations match one configured `column` and one configured `rackCode`.
 - A missing JSON `role` is normalized to `ServerRole.GENERAL_PURPOSE` when the domain is built.
 - Model-specific thermal capacity and heat dissipation must be declared together.

@@ -136,8 +136,8 @@ public final class CoupledRoomTemperatureSystem implements Simulatable {
         double totalPower = 0.0;
         for (int i = 0; i < count; i++) {
             Server server = servers.get(i);
-            var state = serverTemperatures.getThermalState(server.getCode());
-            if (state == null) throw new IllegalStateException("missing thermal state for " + server.getCode());
+            var state = serverTemperatures.getThermalStateAt(server.getLocation());
+            if (state == null) throw new IllegalStateException("missing thermal state for " + server.getLocation());
             temperatures[i] = initial[i] = state.getTemperatureCelsius();
             ServerThermalProperties properties = server.getConfig().thermalProperties();
             capacity[i] = properties == null ? serverOptions.thermalCapacityJoulesPerCelsius() : properties.thermalCapacityJoulesPerCelsius();
@@ -315,7 +315,7 @@ public final class CoupledRoomTemperatureSystem implements Simulatable {
                         .map(server -> new ServerHeatLoad(server.getLocation(), server.getCurrentPowerWatts())).toList()),
                 finalRoom)).orElse(null);
         // Publish only after every calculation and snapshot validation succeeds.
-        for (int i = 0; i < count; i++) serverTemperatures.setTemperatureCelsius(servers.get(i).getCode(), temperatures[i]);
+        for (int i = 0; i < count; i++) serverTemperatures.setTemperatureCelsiusAt(servers.get(i).getLocation(), temperatures[i]);
         roomTemperatureCelsius = room;
         rackAirTemperatures = nextRackAirSnapshot;
         consumedItEnergyWh = nextItEnergyWh;
@@ -368,7 +368,7 @@ public final class CoupledRoomTemperatureSystem implements Simulatable {
     @Override
     public void reset() {
         for (Server server : datacenter.getServers())
-            serverTemperatures.setTemperatureCelsius(server.getCode(), serverOptions.defaultInitialTemperatureCelsius());
+            serverTemperatures.setTemperatureCelsiusAt(server.getLocation(), serverOptions.defaultInitialTemperatureCelsius());
         roomTemperatureCelsius = roomOptions.initialTemperatureCelsius();
         consumedItEnergyWh = 0;
         consumedRoomCoolingEnergyWh = 0;

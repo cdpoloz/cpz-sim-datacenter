@@ -21,7 +21,7 @@ public final class ServerThermalProtectionSystem implements Simulatable {
         // elapsedSeconds identifies the end of the new interval; control acts at its start.
         double startSeconds = Math.max(0, tick.elapsedSeconds() - tick.deltaSeconds());
         for (Server server : datacenter.getServers())
-            server.evaluateThermalProtection(temperatures.getThermalState(server.getCode()).getTemperatureCelsius(), startSeconds);
+            server.evaluateThermalProtection(temperatures.getThermalStateAt(server.getLocation()).getTemperatureCelsius(), startSeconds);
     }
 
     @Override public void reset() {

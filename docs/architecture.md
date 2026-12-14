@@ -83,6 +83,15 @@ The `slot` part is opaque. It may be `U01`, `S01`, `GPU-A`, `NETWORK`, or any ot
 non-blank slot code declared by the rack. The backend does not derive physical
 position by parsing the slot text.
 
+The server code is a presentation value, not an identity. Because every
+component is opaque and may contain `-`, two different installed positions can
+render the same text: `(A, B-C, D)` and `(A-B, C, D)` both produce `A-B-C-D`.
+Identity is the `ServerLocation` record, compared by its three components.
+Per-server state stores are therefore keyed by `ServerLocation`, and a code that
+more than one installed location produces is rejected instead of resolved to an
+arbitrary candidate. See [Temperature Model](temperature.md) and
+[Server Health](server-health.md).
+
 `Datacenter` exposes location-aware lookup APIs:
 
 ```java

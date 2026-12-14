@@ -86,7 +86,7 @@ public final class RackTemperatureInputSystem implements Simulatable {
                             location -> rackTemperatureInputSource.temperatureCelsius(location, tick)
                     );
             validateObservedTemperature(observedTemperatureCelsius);
-            temperatureSystem.setTemperatureCelsius(server.getCode(), observedTemperatureCelsius);
+            temperatureSystem.setTemperatureCelsiusAt(server.getLocation(), observedTemperatureCelsius);
             server.evaluateThermalProtection(observedTemperatureCelsius, tick.elapsedSeconds());
             double inferredPowerWatts = server.getStatus() == HardwareStatus.OFFLINE
                     ? 0.0 : inferPowerWatts(server, observedTemperatureCelsius);

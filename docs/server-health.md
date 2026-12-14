@@ -57,6 +57,18 @@ source of status for the rest of the simulation:
 Calling `ServerHealthSystem.reset()` clears alert reasons and returns every
 non-`OFFLINE` server to `OK`; it preserves `OFFLINE`.
 
+## Health State Lookup
+
+`ServerHealthSystem` stores one `ServerHealthState` per `ServerLocation`, so two
+installed positions that render the same `ServerLocation.code()` keep
+independent health. `getHealthState(String serverCode)` returns `null` for an
+unknown code and throws `IllegalArgumentException` for a code produced by more
+than one installed server. `getHealthStateAt(ServerLocation)` is the
+unambiguous path, and `getHealthStatesByLocation()` exposes the whole store
+keyed by location. The system reads the tick temperature with
+`TemperatureSystem.getThermalStateAt(server.getLocation())`, so thermal and
+health state always refer to the same physical position.
+
 ## Thermal levels
 
 `ServerHealthState.getThermalAlertLevel()` and

@@ -45,11 +45,12 @@ public final class TemperatureInputSystem implements Simulatable {
     public void update(SimulationTick tick) {
         Objects.requireNonNull(tick, "tick must not be null");
         for (Server server : datacenter.getServers()) {
-            temperatureSystem.setTemperatureCelsius(
-                    server.getCode(),
+            temperatureSystem.setTemperatureCelsiusAt(
+                    server.getLocation(),
                     temperatureInputSource.temperatureCelsius(server, tick)
             );
-            server.evaluateThermalProtection(temperatureSystem.getThermalState(server.getCode()).getTemperatureCelsius(),
+            server.evaluateThermalProtection(
+                    temperatureSystem.getThermalStateAt(server.getLocation()).getTemperatureCelsius(),
                     tick.elapsedSeconds());
         }
     }

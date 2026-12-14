@@ -2,6 +2,7 @@ package com.cpz.sim.datacenter.system;
 
 import com.cpz.sim.datacenter.model.Datacenter;
 import com.cpz.sim.datacenter.model.Server;
+import com.cpz.sim.datacenter.model.ServerLocation;
 import com.cpz.sim.datacenter.model.ServerThermalProperties;
 import com.cpz.sim.datacenter.temperature.ConstantServerTemperatureReferenceProvider;
 import com.cpz.sim.datacenter.temperature.ServerTemperatureModel;
@@ -27,6 +28,13 @@ import java.util.*;
  * falling back to the global {@link TemperatureSystemOptions}. The initial
  * server temperature always comes from the global options.</p>
  *
+ * <p>Thermal states are stored per {@link ServerLocation}, so two different
+ * physical positions that render the same {@code ServerLocation#code()} keep
+ * independent temperatures. The code-based accessors remain available: they
+ * resolve a unique code, return {@code null} or reject an unknown one as
+ * before, and reject an ambiguous one with an {@link IllegalArgumentException}
+ * that points to the location-based accessors.</p>
+ *
  * @author CPZ
  */
 public final class TemperatureSystem implements Simulatable {
@@ -34,7 +42,8 @@ public final class TemperatureSystem implements Simulatable {
     private final Datacenter datacenter;
     private final TemperatureSystemOptions options;
     private final ServerTemperatureModel temperatureModel;
-    private final Map<String, ServerThermalState> thermalStates = new HashMap<>();
+    private final Map<ServerLocation, ServerThermalState> thermalStates = new HashMap<>();
+    private final ServerCodeIndex serverCodeIndex = new ServerCodeIndex();
     private final ServerTemperatureReferenceProvider temperatureReferenceProvider;
 
     /**
@@ -78,16 +87,27 @@ public final class TemperatureSystem implements Simulatable {
 
     private void initializeThermalStates() {
         for (Server server : datacenter.getServers()) {
-            String serverCode = requireNonBlank(server.getCode(), "server.code");
-            ServerThermalState previous = thermalStates.put(
-                    serverCode,
-                    new ServerThermalState(
-                            serverCode,
-                            options.defaultInitialTemperatureCelsius()
-                    )
-            );
-            if (previous != null) throw new IllegalArgumentException("Duplicate server code found while initializing thermal states: " + serverCode);
+            ServerLocation location = server.getLocation();
+            ServerThermalState previous = thermalStates.put(location, createThermalState(location));
+            if (previous != null)
+                throw new IllegalArgumentException("Duplicate server location found while initializing thermal states: " + location);
+            serverCodeIndex.add(location);
         }
+    }
+
+    private ServerThermalState createThermalState(ServerLocation location) {
+        return new ServerThermalState(
+                requireNonBlank(location.code(), "server.code"),
+                options.defaultInitialTemperatureCelsius()
+        );
+    }
+
+    /** Registers a server observed after initialization, keeping the code index current. */
+    private ServerThermalState registerThermalState(ServerLocation location) {
+        ServerThermalState state = createThermalState(location);
+        thermalStates.put(location, state);
+        serverCodeIndex.add(location);
+        return state;
     }
 
     @Override
@@ -95,10 +115,9 @@ public final class TemperatureSystem implements Simulatable {
         Objects.requireNonNull(tick, "tick must not be null.");
         double deltaSeconds = tick.deltaSeconds();
         for (Server server : datacenter.getServers()) {
-            ServerThermalState state = thermalStates.computeIfAbsent(
-                    server.getCode(),
-                    code -> new ServerThermalState(code, options.defaultInitialTemperatureCelsius())
-            );
+            ServerLocation location = server.getLocation();
+            ServerThermalState state = thermalStates.get(location);
+            if (state == null) state = registerThermalState(location);
             double currentPowerWatts = server.getCurrentPowerWatts();
             double referenceTemperatureCelsius = temperatureReferenceProvider.temperatureCelsiusFor(server);
             if (!Double.isFinite(referenceTemperatureCelsius))
@@ -137,8 +156,32 @@ public final class TemperatureSystem implements Simulatable {
         return this.datacenter == datacenter && this.options.equals(options);
     }
 
+    /**
+     * Returns the thermal state of the server identified by a server code.
+     *
+     * @param serverCode non-blank server code
+     * @return the thermal state, or {@code null} when no installed server
+     *         produces that code
+     * @throws IllegalArgumentException if {@code serverCode} is blank, or if more
+     *         than one installed server location produces it
+     */
     public ServerThermalState getThermalState(String serverCode) {
-        return thermalStates.get(requireNonBlank(serverCode, "serverCode"));
+        ServerLocation location = serverCodeIndex.resolve(requireNonBlank(serverCode, "serverCode"));
+        return location == null ? null : thermalStates.get(location);
+    }
+
+    /**
+     * Returns the thermal state of the server installed at a physical location.
+     *
+     * <p>Equal locations resolve to the same state, so a caller may rebuild the
+     * location instead of holding the original instance.</p>
+     *
+     * @param location physical server location
+     * @return the thermal state, or {@code null} when no state exists for it
+     */
+    public ServerThermalState getThermalStateAt(ServerLocation location) {
+        Objects.requireNonNull(location, "location must not be null.");
+        return thermalStates.get(location);
     }
 
     /**
@@ -148,16 +191,40 @@ public final class TemperatureSystem implements Simulatable {
      * telemetry adapter supplies measured temperatures instead of deriving them
      * from server power.</p>
      *
+     * <p>An ambiguous code is rejected and no state is written.</p>
+     *
      * @param serverCode server code
      * @param temperatureCelsius temperature in degrees Celsius
+     * @throws IllegalArgumentException if the code is blank, unknown or ambiguous,
+     *         or if the temperature is not finite
      */
     public void setTemperatureCelsius(String serverCode, double temperatureCelsius) {
         String code = requireNonBlank(serverCode, "serverCode");
         if (!Double.isFinite(temperatureCelsius))
             throw new IllegalArgumentException("temperatureCelsius must be finite");
-        ServerThermalState state = thermalStates.get(code);
+        ServerLocation location = serverCodeIndex.resolve(code);
+        ServerThermalState state = location == null ? null : thermalStates.get(location);
         if (state == null)
             throw new IllegalArgumentException("Unknown server code: " + code);
+        state.setTemperatureCelsius(temperatureCelsius);
+    }
+
+    /**
+     * Sets the current thermal state of the server installed at a physical
+     * location.
+     *
+     * @param location physical server location
+     * @param temperatureCelsius temperature in degrees Celsius
+     * @throws IllegalArgumentException if no state exists for the location, or if
+     *         the temperature is not finite
+     */
+    public void setTemperatureCelsiusAt(ServerLocation location, double temperatureCelsius) {
+        Objects.requireNonNull(location, "location must not be null.");
+        if (!Double.isFinite(temperatureCelsius))
+            throw new IllegalArgumentException("temperatureCelsius must be finite");
+        ServerThermalState state = thermalStates.get(location);
+        if (state == null)
+            throw new IllegalArgumentException("Unknown server location: " + location);
         state.setTemperatureCelsius(temperatureCelsius);
     }
 
@@ -168,9 +235,21 @@ public final class TemperatureSystem implements Simulatable {
         return Collections.unmodifiableCollection(thermalStates.values());
     }
 
+    /**
+     * Returns the current thermal state of all installed servers indexed by
+     * physical location.
+     *
+     * <p>Unlike {@link #getThermalStates()}, this view stays unambiguous when two
+     * installed servers produce the same server code.</p>
+     */
+    public Map<ServerLocation, ServerThermalState> getThermalStatesByLocation() {
+        return Collections.unmodifiableMap(thermalStates);
+    }
+
     @Override
     public void reset() {
         thermalStates.clear();
+        serverCodeIndex.clear();
         initializeThermalStates();
     }
 

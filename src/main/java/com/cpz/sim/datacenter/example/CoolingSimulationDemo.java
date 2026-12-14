@@ -216,7 +216,7 @@ public final class CoolingSimulationDemo {
                     server.getRole(),
                     server.getUtilization(),
                     server.getCurrentPowerWatts(),
-                    temperatureSystem.getThermalState(server.getCode()).getTemperatureCelsius()
+                    temperatureSystem.getThermalStateAt(server.getLocation()).getTemperatureCelsius()
             );
         }
     }

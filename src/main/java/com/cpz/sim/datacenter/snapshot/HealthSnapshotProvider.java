@@ -51,8 +51,8 @@ public class HealthSnapshotProvider {
     }
 
     private ServerHealthSnapshot captureServer(Server server) {
-        ServerHealthState healthState = healthSystem.getHealthState(server.getCode());
-        ServerThermalState thermalState = temperatureSystem.getThermalState(server.getCode());
+        ServerHealthState healthState = healthSystem.getHealthStateAt(server.getLocation());
+        ServerThermalState thermalState = temperatureSystem.getThermalStateAt(server.getLocation());
         if (thermalState == null) throw new IllegalStateException("Missing thermal state for server: " + server.getCode());
         return new ServerHealthSnapshot(
                 server.getCode(),
