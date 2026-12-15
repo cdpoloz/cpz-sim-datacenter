@@ -9,11 +9,12 @@
 power, simplified server temperature, server health, accumulated energy
 consumption, and a simplified cooling model for a datacenter. It is an
 independent Maven library intended to be consumed by other applications, for
-example a UI such as `sim-datacenter-ui`.
+example the companion UI `cpz-sim-datacenter-ui`.
 
-It does not include Processing, a graphical UI, client-specific logic, or a
-full room-level HVAC model. The API is preliminary and may change before the
-final `0.1.0` release.
+It does not include Processing, a graphical UI, or client-specific logic. Its
+optional room-air, rack-air and cooling-zone models are deliberately simplified
+and are not a full HVAC simulation. The API is preliminary and may change before
+the final `0.1.0` release.
 
 ---
 
@@ -22,10 +23,14 @@ final `0.1.0` release.
 Current version:
 
 ```xml
-<groupId>com.cpz.sim</groupId>
+<groupId>com.cpz.sim.datacenter</groupId>
 <artifactId>cpz-sim-datacenter</artifactId>
 <version>0.1.0-alpha.1</version>
 ```
+
+These are the coordinates declared by `pom.xml`. Earlier revisions of this file
+advertised the group `com.cpz.sim`, which no longer matches any artifact this
+project produces.
 
 Available in `0.1.0-alpha.1`:
 
@@ -55,6 +60,12 @@ Available in `0.1.0-alpha.1`:
 - Health snapshots through `HealthSnapshotProvider`, `HealthSnapshot`, and `ServerHealthSnapshot`.
 - Optional critical thermal hysteresis through `health.criticalTemperatureCelsius`;
   health snapshots expose `thermalAlertLevel()` without UI-side threshold checks.
+- Single-call tick assembly through `DatacenterSimulationCompositionFactory` and
+  `DatacenterSimulationComposition`, used by both views of the companion UI.
+- Optional coupled room-air and dedicated rack cooling through `roomAirTemperature`
+  and `rackCooling`; see [Integrated Rack Cooling Examples](docs/rack-cooling-examples.md).
+- Aggregate `DatacenterOperationalSnapshot` and an in-memory, consumer-owned
+  `DatacenterSimulationHistory` filled by `DatacenterSimulationHistoryRecorder`.
 
 Important rules:
 
@@ -89,11 +100,38 @@ Important rules:
 
 ## Requirements
 
-- Java 26.
+Toolchain:
+
+- Java 26. `pom.xml` sets `maven.compiler.release` to `26`, so an older JDK
+  cannot build or run this library.
 - Maven.
-- `cpz-sim-foundation` version `0.1.0-alpha.1`, installed locally or available from a configured Maven repository.
-- `cpz-utils` version `0.2.3`, resolved by Maven.
-- Jackson Databind, resolved by Maven.
+
+Install first when it is not reachable from a configured repository:
+
+- `com.cpz.sim.foundation:cpz-sim-foundation:0.1.0-alpha.1`. It provides
+  `SimulationEngine`, `SimulationClock` and `SimulationTick`, and it is not
+  published on Maven Central. Build and install it before this project.
+
+Resolved transitively by Maven, with no action from a consumer:
+
+- `io.github.cdpoloz:cpz-utils:0.2.4` (`FractalNoise`, `PerlinNoise`, `Timer`).
+- `com.fasterxml.jackson.core:jackson-databind:2.21.4` (JSON configuration).
+- `org.apache.poi:poi-ooxml:6.0.0` (XLSX customer datasets and templates). It is
+  a `compile` dependency, so it and its own transitive artifacts reach every
+  consumer classpath even when the XLSX loader is unused.
+
+Build-time only:
+
+- `org.junit.jupiter:junit-jupiter:5.12.2`, declared with `test` scope. It is not
+  part of the published classpath of a consumer.
+
+Not requirements of this backend:
+
+- Processing and `cpz-sim-runtime` are dependencies of the companion UI, not of
+  this library. See [Using the Library from a Maven UI](docs/getting-started-ui.md).
+
+This project is not published to a public repository at this time; install it
+locally as described below.
 
 ---
 
@@ -114,15 +152,24 @@ mvn clean install
 If `cpz-sim-foundation` is not published in a reachable repository, install it in
 the local Maven repository before building this project.
 
+The coordinates `com.cpz.sim.datacenter:cpz-sim-datacenter:0.1.0-alpha.1` are
+reused across revisions, so a local repository can hold an older build under the
+same coordinates. When a consumer must run against a specific revision, install
+that revision and check the resolved artifact instead of assuming it:
+
+```bash
+mvn dependency:build-classpath -Dmdep.outputFile=target/classpath.txt
+```
+
 ---
 
 ## Quick Usage
 
-Maven dependency for a consumer such as `sim-datacenter-ui`:
+Maven dependency for a consumer such as `cpz-sim-datacenter-ui`:
 
 ```xml
 <dependency>
-    <groupId>com.cpz.sim</groupId>
+    <groupId>com.cpz.sim.datacenter</groupId>
     <artifactId>cpz-sim-datacenter</artifactId>
     <version>0.1.0-alpha.1</version>
 </dependency>
@@ -132,7 +179,13 @@ Recommended local order when all projects are under development:
 
 1. Install `cpz-sim-foundation`.
 2. Install `cpz-sim-datacenter`.
-3. Build or run `sim-datacenter-ui`.
+3. Install `cpz-sim-runtime`, which the companion UI needs and this backend does
+   not use.
+4. Build or run `cpz-sim-datacenter-ui`.
+
+[Using the Library from a Maven UI](docs/getting-started-ui.md) is the reference
+for the complete integration flow: one tick composition, the two clocks, history
+recording and the current integration limits.
 
 ---
 
@@ -196,6 +249,17 @@ Recommended local order when all projects are under development:
 `U42`. `RACK-C01-R02` uses explicit opaque slot codes and exists even though it has
 no installed servers. The first server explicitly has role `AI`; the second omits
 `role` and is built as `GENERAL_PURPOSE`.
+
+This configuration declares no `cooling` block, so it belongs to the
+uncooled route: `JsonDatacenterConfigLoader`, `DatacenterFactory` and
+`DatacenterInputPipelineFactory` plus `ServerHealthSystem` and
+`EnergyConsumptionSystem`, as shown under
+[Simulation Pipeline and Snapshots](#simulation-pipeline-and-snapshots).
+`DatacenterSimulationCompositionFactory` rejects it with
+`the interactive composition requires a cooling configuration` and leaves the
+caller's engine untouched. For a complete configuration that the composition
+accepts, see
+[one composition per simulation](docs/getting-started-ui.md#one-composition-per-simulation).
 
 The same `rackCode` may appear in different columns:
 
@@ -330,6 +394,18 @@ and not a replacement for configured health hysteresis thresholds.
 
 ## Simulation Pipeline and Snapshots
 
+An interactive consumer should not assemble the tick by hand.
+`DatacenterSimulationCompositionFactory.register(...)` registers the complete
+tick on the caller's engine in one call, selects the systems from
+`dataInputMode` and the configured granularities, and returns a
+`DatacenterSimulationComposition` with the effective systems and the per-tick
+captures. It requires a `cooling` block. The flow, its preconditions and a
+runnable example are in
+[Using the Library from a Maven UI](docs/getting-started-ui.md).
+
+The sections below describe the lower-level route, which remains available for
+configurations without `cooling`.
+
 The historical utilization-driven causal simulation order without cooling is:
 
 ```text
@@ -358,8 +434,10 @@ rule that `TEMPERATURE_DRIVEN` writes observed temperature through
 `RackTemperatureInputSystem` and must not run `TemperatureSystem.update(...)`
 afterward.
 
-Recommended flow using JSON `workloadFactor`, `FractalNoise`,
-`NoiseWorkloadSource`, and `ScaledWorkloadSource`:
+Flow without `cooling`, using JSON `workloadFactor`, `FractalNoise`,
+`NoiseWorkloadSource`, and `ScaledWorkloadSource`. This is a partial fragment:
+it shows statements only, without the enclosing class or the imports, and it
+assumes the backend repository root as the working directory.
 
 ```java
 DatacenterDefinition definition =
@@ -392,7 +470,7 @@ ServerHealthSystem healthSystem =
         new ServerHealthSystem(datacenter, temperatureSystem, healthOptions);
 EnergyConsumptionSystem energySystem = new EnergyConsumptionSystem(datacenter);
 
-SimulationEngine engine = new SimulationEngine(new SimulationClock(Duration.ofMinutes(30)));
+SimulationEngine engine = new SimulationEngine(new SimulationClock(Duration.ofMinutes(1)));
 new DatacenterInputPipelineFactory().registerInputSystems(
         engine,
         definition,
@@ -416,6 +494,11 @@ EnergyConsumptionSnapshot energySnapshot = energyProvider.snapshot(tick);
 TemperatureSnapshot temperatureSnapshot = temperatureProvider.snapshot(tick);
 HealthSnapshot healthSnapshot = healthProvider.snapshot(tick);
 ```
+
+The `SimulationClock` duration is the simulated time one step represents, not a
+real-time interval. One minute per step matches both views of the companion UI.
+A consumer that drives the engine from a real-time timer keeps the two apart;
+see [the two clocks](docs/getting-started-ui.md#the-two-clocks).
 
 The energy snapshot captures tick index, elapsed seconds, total IT power,
 accumulated energy and one entry per server with rack, slot, `HardwareStatus`,
@@ -459,8 +542,9 @@ JSON
 For consumer applications that need to inspect the plan without registering
 systems, `DatacenterDataInputModePlanner.planFor(definition.dataInputMode())`
 describes which parts of the state are backend-derived and which parts are
-externally supplied. `DatacenterInputPipelineFactory` is the productive
-assembly point. In `UTILIZATION_DRIVEN`, utilization is supplied through
+externally supplied. `DatacenterInputPipelineFactory` is the assembly point for
+the input side of this lower-level route; `DatacenterSimulationCompositionFactory`
+builds on it and assembles the whole tick. In `UTILIZATION_DRIVEN`, utilization is supplied through
 `WorkloadSource`, power is derived by `PowerConsumptionSystem`, and temperature
 is derived by `TemperatureSystem`. In `POWER_DRIVEN`, server power is supplied
 through `PowerInputSystem` and `ServerPowerInputSource`; utilization is
@@ -497,7 +581,9 @@ The demos are located in `src/main/java/com/cpz/sim/datacenter/example`:
   registration to `DatacenterInputPipelineFactory`.
 - `EnergySnapshotSimulationDemo`: loads JSON, simulates `FractalNoise + workloadFactor` with the energy-only pipeline, and emits energy snapshots.
 - `TemperatureSimulationDemo`: in-code simulation with workload, power, temperature, and energy systems plus separate energy and temperature snapshots; it does not register `ServerHealthSystem`.
-- `CoolingSimulationDemo`: in-code simulation with cooling units, cooling snapshots, and temperature integration.
+- `CoolingSimulationDemo`: in-code simulation with cooling units, cooling snapshots, and temperature integration. It is interactive and reads keyboard commands from standard input.
+- `RackCoolingComparisonDemo`: loads a JSON definition with `cooling`, `roomAirTemperature` and `rackCooling`, runs six scenarios and writes CSV to standard output. It is the reproducible reference for the cooled configuration; see [Integrated Rack Cooling Examples](docs/rack-cooling-examples.md).
+- `CustomerDatasetInspectionDemo` and `CustomerDatasetReplayDemo`: inspect and replay an XLSX customer dataset; see [Customer Dataset Import and Replay](docs/customer-datasets.md).
 
 The runnable demos above that omit `ServerHealthSystem` retain the configured
 server status. Use the complete pipeline shown earlier when snapshots must expose
@@ -535,19 +621,23 @@ argument; by default it uses `data/config/demo-datacenter-medium.json`.
 ## Roadmap
 
 This milestone closes the first functional base for energy simulation, the
-initial server temperature model, automatic server health evaluation, and the
-first cooling integration from JSON to runtime snapshots. Future work outside
-the current scope:
+initial server temperature model, automatic server health evaluation, the
+cooling integration from JSON to runtime snapshots, and the single-call tick
+composition consumed by the companion UI. Configurable hot-aisle mapping through
+`layout.hotAisles` is part of this milestone and is no longer pending. Future
+work outside the current scope:
 
 - Stable final `0.1.0` API.
 - Additional production telemetry adapters for externally provided power and
   temperature feeds.
-- Server-level and room-level temperature input.
-- Configurable hot-aisle mapping for arbitrary layouts.
+- Server-level and room-level granularity for `TEMPERATURE_DRIVEN` input, which
+  currently accepts rack and hot-aisle observations only.
 - Hot-aisle gradients, multiple sensors per aisle, and localized recirculation
   effects.
-- More detailed rack inlet, room, and cooling-zone thermal modeling.
-- Additional visualizations beyond the [companion Processing UI](https://github.com/cdpoloz/cpz-sim-datacenter-ui).
+- Rack inlet temperature, calibrated room parameters, and airflow coupling
+  between racks.
+- Additional visualizations beyond the companion UI
+  [cpz-sim-datacenter-ui](https://github.com/cdpoloz/cpz-sim-datacenter-ui).
 - More complete public contracts for consumer applications.
 
 ---
