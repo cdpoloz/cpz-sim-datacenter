@@ -270,8 +270,12 @@ generatedHeatWatts = server.currentPowerWatts
 ```
 
 The provider must run after `PowerConsumptionSystem`, so the cooling input uses
-the electrical power calculated for the current tick. `OFFLINE` servers have
-`0 W` power and therefore contribute no generated heat.
+the electrical power calculated for the current tick. It reads the **delivered**
+power of every installed server, with no online filter, so an `OFFLINE` server
+contributes whatever it actually draws: nothing when it is offline by operator or
+initial status, and its `shutdownPowerWatts` while it is thermally `SHUTDOWN`. A
+positive standby therefore does contribute generated heat. See
+[Thermal protection](thermal-protection.md#availability-delivered-load-and-effective-power).
 
 When a `SimulationTick` is already available, `DatacenterCoolingTickInputProvider`
 offers the equivalent adapter that reads the current server power and produces a

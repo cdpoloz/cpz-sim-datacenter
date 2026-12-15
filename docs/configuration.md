@@ -361,7 +361,12 @@ Rack-level inference policy:
   range.
 - Utilization is inferred from power through the same server helper used by
   `POWER_DRIVEN`.
-- Offline servers keep zero power and zero utilization.
+- Offline servers keep zero utilization, and the two kinds of offline differ:
+  a server offline by operator or initial status is skipped, keeps `0 W` and gets
+  no observation written, while a thermally `SHUTDOWN` server keeps receiving the
+  observation, so its recovery can be evaluated, and delivers its
+  `shutdownPowerWatts`. See
+  [Thermal protection](thermal-protection.md#availability-delivered-load-and-effective-power).
 - In `TEMPERATURE_DRIVEN`, `RackTemperatureInputSystem` writes observed or
   adapted temperature into `TemperatureSystem`. Do not register
   `TemperatureSystem` afterward as a simulatable in the same tick, or it will
@@ -685,8 +690,12 @@ value. See [Workloads](workloads.md).
 ```
 
 In this example `RACK-A01-R02` is an empty rack. The server in `U02` is installed
-but `OFFLINE`; after running `WorkloadSystem` and `PowerConsumptionSystem`, it must
-end up with `0.0f` utilization and `0.0f` power.
+but `OFFLINE`; after running `WorkloadSystem` and `PowerConsumptionSystem`, it
+ends up with `0.0f` utilization and `0.0f` power. That zero holds for this
+example, where the server is offline by its initial status and its model declares
+no `thermalProtection`. A model with an enabled profile whose server is thermally
+`SHUTDOWN` delivers its `shutdownPowerWatts` instead; see
+[Thermal protection](thermal-protection.md#availability-delivered-load-and-effective-power).
 
 An empty slot is different from an `OFFLINE` server:
 

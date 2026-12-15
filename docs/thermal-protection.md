@@ -58,6 +58,48 @@ measurements. A CPU Tjunction limit must not be assigned directly to a calibrate
 representative-server model without establishing what that temperature means.
 Use a separate model code where equipment requires a different protection profile.
 
+## Availability, delivered load and effective power
+
+A request is not an effective value. `Server` keeps the demand it was given,
+`getRequestedUtilization()` and `getRequestedPowerWatts()`, separately from what
+it actually delivers, `getUtilization()` and `getCurrentPowerWatts()`. The limits
+below apply to the delivered value only: `applyPowerLimit()` caps or zeroes what
+is delivered and leaves the stored request untouched.
+
+Writing a new input is a different operation. `updatePowerConsumption()`
+recomputes the request from the requested utilization, and
+`setCurrentPowerWatts(...)` replaces it outright. Both then apply the limit. So
+the request changes when an input system writes one, not when a limit is applied.
+
+| Case | `HardwareStatus` | `getThermalProtectionState()` | Delivered utilization | Effective `getCurrentPowerWatts()` | Return to service |
+| --- | --- | --- | --- | --- | --- |
+| Declared slot with no installed server | — | — | — | — | Not a server: it has no state and appears in no snapshot |
+| Installed and operating | `OK` or `ALERT` | `NORMAL` | the requested value | `min(requested, maxPowerWatts)` | — |
+| Protection throttling | `OK` or `ALERT` | `THROTTLED` | `min(requested, throttledMaxUtilization)` | `min(requested, powerCapWatts)` | Leaves THROTTLED at or below `throttleRecoveryTemperatureCelsius` |
+| Installed initially or manually offline | `OFFLINE` | `NORMAL` | `0` | `0 W` | Only an explicit `setStatus(...)`; never automatic |
+| Thermal shutdown | `OFFLINE` | `SHUTDOWN` | `0` | `shutdownPowerWatts`, zero or positive | Temperature at or below `restartTemperatureCelsius`, off time at or above `minimumShutdownSeconds`, and `AUTOMATIC` or a queued request |
+
+The last two rows both report `OFFLINE`. `HardwareStatus` alone cannot tell them
+apart, which is why `getThermalProtectionState()` exists: an operator shutdown
+keeps `NORMAL` and draws nothing, while a protection shutdown keeps `SHUTDOWN`
+and draws its configured standby power. A consumer that needs the difference
+reads the protection state, not the status.
+
+What the stored request holds for an offline server therefore depends on the
+mode, and only the delivered value is the same everywhere:
+
+- `UTILIZATION_DRIVEN`: `WorkloadSystem` sets the requested utilization to zero,
+  so `PowerConsumptionSystem` recomputes the requested power as the model's idle
+  power, which may itself be zero;
+- `POWER_DRIVEN`: `PowerInputSystem` writes a request of `0 W` for an offline
+  server without calling its source, so the stored request is zero;
+- `TEMPERATURE_DRIVEN`: `RackTemperatureInputSystem` likewise writes a request of
+  `0 W` while the server is offline.
+
+In all three the delivered value is `0 W` for an operator or initial shutdown and
+`shutdownPowerWatts` while the server is thermally `SHUTDOWN`. In `THROTTLED` the
+cap only limits: it never raises a demand that is already below the cap.
+
 ## Effective load and energy
 
 NORMAL has no protection cap. In THROTTLED:
@@ -103,13 +145,37 @@ short simulation ticks when studying protection transients; long ticks can
 overshoot a threshold. Advancing only UI frames or pausing does not advance the
 controller or its minimum-off timer.
 
-`RackTemperatureInputSystem` evaluates the current observation before setting
-inferred power, keeps sampling protection-owned shutdowns, and never changes the
-observed temperature. Thus a low reading can permit recovery, while a high
-reading remains visible even after simulated shutdown. `TemperatureInputSystem`
-also evaluates its observed server temperatures. These modes represent observed
-temperatures with hypothetical protection effects on operational state; they do
-not predict the temperature response of the real equipment to a simulated action.
+In `TEMPERATURE_DRIVEN` the factory registers no separate controller;
+`RackTemperatureInputSystem` evaluates the current observation itself, before
+setting inferred power, keeps sampling protection-owned shutdowns, and never
+changes the observed temperature. Thus a low reading can permit recovery, while a
+high reading remains visible even after simulated shutdown. A server that is
+already offline by operator command is skipped entirely: its source is not read
+and its observed temperature is not written. The source is read once per rack and
+shared by the servers of that rack, not once per server.
+
+The two control points evaluate at different instants of the interval:
+`ServerThermalProtectionSystem` at its start, `elapsedSeconds - deltaSeconds`,
+and `RackTemperatureInputSystem` at its end, `tick.elapsedSeconds()`. That does
+not shift recovery, because off time is measured within one route: the shutdown
+instant is stamped by the same control point that later compares against it. With
+uniform 60 s ticks, a shutdown decided on tick 1 and `minimumShutdownSeconds` of
+120, the evaluation instants are 0/60/120 s on the first route and 60/120/180 s
+on the second, and the elapsed off time is 0/60/120 s in both. Tick 3 is the
+first eligible tick on either route.
+
+Eligibility is not recovery. Reaching the minimum off time only removes that
+condition; the observed or integrated temperature must also be at or below
+`restartTemperatureCelsius`, and a `MANUAL` profile additionally needs a queued
+`requestThermalRestart()`. This arithmetic holds for uniform tick durations;
+variable durations, or observations that differ between the two routes, shift the
+instants and must be worked out from the same two rules.
+
+`TemperatureInputSystem` also evaluates its observed server temperatures, but no
+factory registers it; it is available for a hand-assembled server-level
+observation pipeline. These modes represent observed temperatures with
+hypothetical protection effects on operational state; they do not predict the
+temperature response of the real equipment to a simulated action.
 
 ## Restart and operator ownership
 

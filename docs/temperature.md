@@ -6,6 +6,66 @@ These are independent thermal states. The coupled pipeline connects servers and
 air through heat transfer rather than treating electrical power as room heat
 directly. All are backend quantities independent of a UI framework.
 
+## Which thermal model is in effect
+
+Four thermal arrangements exist. Which one runs is decided by the configuration
+and by the pipeline that was assembled, not by a flag, and they are not
+interchangeable readings of the same thing.
+
+| Arrangement | What writes the per-server temperature | How it is written | Reference it exchanges heat with | Requires |
+| --- | --- | --- | --- | --- |
+| Power-derived, no cooling reference | `TemperatureSystem` | integrated from delivered power each tick | the fixed `temperature.ambientTemperatureCelsius` | nothing beyond the `temperature` block |
+| Power-derived with an uncoupled cooling reference | `TemperatureSystem` with `CoolingSnapshotTemperatureReferenceProvider` | integrated from delivered power each tick | the inlet-air temperature of the server's cooling zone, taken from the cooling capture of the same tick | a `cooling` block, and the cooling capture must be published before the thermal update |
+| Coupled room model | `CoupledRoomTemperatureSystem` | integrated, servers and air solved together | a simulated common room-air node, optionally with a local rack-air node in between | `roomAirTemperature`; local rack air additionally requires `rackCooling` |
+| Observed telemetry | `RackTemperatureInputSystem` | assigned from the observation, not integrated | none: the temperature is the input, and power is inferred from it | `dataInputMode: TEMPERATURE_DRIVEN` |
+
+The first two are the same system; they differ only in whether a reference
+provider was installed, which replaces the fixed ambient value per server. They
+coexist with zone cooling but model no air state: the zone inlet temperature is
+read from the cooling capture, and nothing writes back to it.
+
+The rest are mutually exclusive, and the backend enforces it rather than
+coordinating competing states:
+
+- the coupled room model owns the thermal update of the tick. Do not also run
+  `TemperatureSystem.update`, the standalone `RoomAirTemperatureSystem`,
+  `CoolingSystem.tick`, `CoolingSnapshotCoordinator` or `CoolingSimulationSystem`
+  alongside it;
+- `CoupledRoomTemperatureSystemFactory` returns empty without `roomAirTemperature`
+  and rejects `TEMPERATURE_DRIVEN`: an observed temperature needs its own
+  inference model and must not be overwritten by a power-derived update;
+- local rack air never exists on its own. An operational snapshot that carries a
+  rack cooling capture without a room-air capture is rejected;
+- observed telemetry has no second thermal update at all. Registering
+  `TemperatureSystem` as a simulatable after `RackTemperatureInputSystem` would
+  overwrite the observation with a power-derived value.
+
+Common to all of them: the heat a server generates comes from its **delivered**
+electrical power, so a thermally shut-down server at a positive
+`shutdownPowerWatts` still generates heat.
+
+What happens next differs. **In the three arrangements that integrate**, the
+generated heat and the exchange with the reference are two separate terms, and
+the temperature moves with their net balance over the tick:
+
+- a server at `0 W` is neither frozen nor instantly cold: the exchange term alone
+  still moves it toward its reference;
+- positive standby power adds heat. With positive thermal conductance, heat
+  exchange cools a server above its reference temperature, vanishes at equality,
+  and warms a server below it. Above the reference, the net balance determines
+  whether the server cools, stays at the same temperature, or warms;
+- neither term promises monotone cooling or convergence to the configured ambient
+  value. In the coupled model the reference is itself a state that other servers
+  and the cooling equipment are moving, so a server can warm up while idle if its
+  surrounding air is warmer than it is.
+
+**In observed telemetry none of this applies to the temperature.** The value is
+assigned from the observation and no integration follows it within the tick, so
+the delivered power does not move it; power is inferred from the temperature, not
+the other way round. An operator-offline server is skipped and simply keeps
+whatever value it last had, while a thermally `SHUTDOWN` server keeps receiving
+the observation, which is what makes its recovery evaluable.
+
 ## Current Scope
 
 The current milestone implements a server-level thermal model with these classes:
@@ -248,14 +308,20 @@ production-grade thermal accuracy.
 `PowerConsumptionSystem`.
 
 - more power means more thermal input
-- `OFFLINE` servers have `0 W` power, so they stop receiving heat from power consumption
+- the value used is the delivered power, after availability and protection limits
+- a server offline by operator or initial status contributes `0 W`, so it stops
+  receiving heat from power consumption, while a thermally `SHUTDOWN` server
+  contributes its `shutdownPowerWatts`, which may be positive
 
 ### `ambientTemperatureCelsius`
 
 This is the ambient reference used by the simplified thermal model.
 
 - it influences the heat loss term
-- it acts as the temperature the server tends toward when it has no power input
+- it is the temperature the server tends toward with no power input **only in the
+  arrangement that uses it**: an uncoupled cooling reference replaces it with the
+  zone inlet temperature per server, and the coupled model replaces it with the
+  simulated air node
 - it is not a complete room or cooling model
 
 ### `thermalCapacityJoulesPerCelsius`
@@ -269,7 +335,7 @@ This controls thermal inertia.
 
 This controls how strongly the server exchanges heat with the ambient reference.
 
-- larger values pull temperature toward ambient more aggressively
+- larger values pull temperature toward the applicable reference more aggressively
 - in global `TemperatureSystemOptions`, `0.0` disables that dissipation term
 - a model-specific value must be greater than zero
 
@@ -318,17 +384,37 @@ model in that file demonstrates fallback to the global values.
 
 ## OFFLINE Server Behavior
 
-An `OFFLINE` server remains an installed server in the datacenter model, but
-`Server.updatePowerConsumption()` forces its `currentPowerWatts` to `0.0f`.
+An `OFFLINE` server remains an installed server in the datacenter model and keeps
+its own thermal state. What it contributes depends on why it is offline:
 
-As a result:
+- offline by operator command or by its initial JSON status: delivered power is
+  `0.0 W`, so it adds no thermal power from electrical consumption;
+- thermally `SHUTDOWN`: delivered power is the configured `shutdownPowerWatts`,
+  which may be zero or positive, and a positive value keeps generating heat.
 
-- the server does not add thermal power from electrical consumption
-- if its internal temperature is above the ambient input, it cools toward ambient over time
-- if it already equals the ambient input, it remains stable
+In the arrangements that integrate, removing the power term does not remove the
+exchange term. The exchange with the reference continues, so:
 
-The `TemperatureSimulationDemo` includes an `OFFLINE` server that tends toward
-ambient temperature.
+- with no standby, the server moves toward its reference: down from above it, up
+  from below it, and stable at it only while the reference itself is stable;
+- with positive standby power, heat loss can offset the standby heat only when
+  the server is warmer than its reference. If the server is colder, heat flows
+  into it and adds to the standby heat.
+
+None of this is a promise of monotone cooling or of convergence to the configured
+ambient value. Which reference applies is set by the arrangement in
+[which thermal model is in effect](#which-thermal-model-is-in-effect); in the
+coupled model the reference is a simulated air node that other servers and the
+cooling equipment keep moving, so an offline server can warm up.
+
+In observed telemetry there is no such evolution. An operator-offline server is
+skipped by `RackTemperatureInputSystem` and can keep its last written value
+unchanged; a thermally `SHUTDOWN` server keeps receiving the observation, and its
+temperature is whatever that observation says.
+
+The `TemperatureSimulationDemo` includes an `OFFLINE` server in the uncoupled
+arrangement, where the reference is the fixed ambient input and the server does
+tend toward it.
 
 ## Relationship to Other Systems
 
@@ -412,7 +498,8 @@ It demonstrates:
 - `EnergyConsumptionSnapshotProvider`
 - `TemperatureSnapshotProvider`
 - separate energy and temperature snapshots
-- an `OFFLINE` server with `0 W` power that trends toward ambient
+- an `OFFLINE` server with `0 W` power that trends toward ambient, which is the
+  reference in this uncoupled arrangement
 
 The demo does not register `ServerHealthSystem`; consequently, the status printed
 by that demo remains the status assigned when each server is constructed. Add

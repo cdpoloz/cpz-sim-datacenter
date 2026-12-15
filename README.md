@@ -70,7 +70,11 @@ Available in `0.1.0-alpha.1`:
 Important rules:
 
 - An empty rack represents physical infrastructure with no installed server.
-- An `OFFLINE` server represents an installed server that is powered off or not operational.
+- An `OFFLINE` server represents an installed server that is powered off or not
+  operational. It is not an empty slot: a declared slot with no installed server
+  has no state at all. `OFFLINE` also covers two different cases, told apart by
+  `Server.getThermalProtectionState()`: an operator or initial shutdown, which
+  stays `NORMAL`, and a protection shutdown, which reports `SHUTDOWN`.
 - Rack identity is `column + rackCode`; server identity is `column + rackCode + slot`.
 - `ServerLocation.code()` is a presentation value. Two different installed
   positions can render the same text, so per-server thermal and health state is
@@ -82,12 +86,29 @@ Important rules:
   When absent, the global `TemperatureSystemOptions` values are used. These
   properties are independent of `ServerRole`.
 - Slot codes are opaque identifiers declared by each rack. A UI should read rack slots from the backend and match servers by exact `column + rackCode + slot`.
-- `WorkloadSystem` forces `utilization = 0.0f` for `OFFLINE` servers and does not query the `WorkloadSource` for them.
-- `Server.updatePowerConsumption()` forces `currentPowerWatts = 0.0f` for `OFFLINE` servers.
+- An `OFFLINE` server is not fed from the authoritative source of its mode, and
+  each mode skips only its own: `WorkloadSystem` assigns `utilization = 0.0`
+  without calling the `WorkloadSource`, and `PowerInputSystem` writes `0.0 W`
+  without calling the `ServerPowerInputSource`. In `TEMPERATURE_DRIVEN` the rule
+  depends on why the server is offline: `RackTemperatureInputSystem` skips an
+  operator-offline server entirely, leaving its observed temperature unwritten,
+  while a thermally `SHUTDOWN` server keeps receiving the observation, which is
+  how its recovery is evaluated. That observation is read once per rack and
+  shared by the servers of the rack, not once per server.
+- Delivered power for an `OFFLINE` server is `0.0 W` when the server is offline
+  by operator or initial status, and `shutdownPowerWatts` while it is thermally
+  `SHUTDOWN`; that standby value may be zero or positive. Applying that limit
+  does not change the stored request, but an input system writing a new one does:
+  in `UTILIZATION_DRIVEN` the recomputed request lands on idle power, while
+  `POWER_DRIVEN` and `TEMPERATURE_DRIVEN` write a request of `0 W`. See
+  [Thermal protection](docs/thermal-protection.md#availability-delivered-load-and-effective-power).
 - The JSON `status` is the initial hardware status. On every tick,
   `ServerHealthSystem` recalculates non-`OFFLINE` status as `OK` or `ALERT` from
   current utilization and temperature using configured thresholds.
-- `OFFLINE` has priority and is never overwritten by `ServerHealthSystem`.
+- `OFFLINE` has priority and is never overwritten by `ServerHealthSystem`, which
+  only clears the alert reasons of an offline server. Leaving a thermal
+  `SHUTDOWN` is decided by the backend protection controller from temperature,
+  minimum off time and restart policy, not by health evaluation and not by a UI.
 - `workloadFactor` can be greater than `1.0`; the final utilization produced by `ScaledWorkloadSource` is clamped to `[0, 1]`.
 - `WorkloadFactorProviderFactory` indexes `workloadFactor` by `ServerLocation`, so
   each installed position keeps its own factor even when two positions render the

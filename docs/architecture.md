@@ -246,7 +246,12 @@ clamped temperature ratio:
 The ratio is clamped to `[0, 1]`, then mapped onto each online server's
 `idlePowerWatts..maxPowerWatts` range. Server utilization is inferred from that
 power through the same `Server.estimateUtilizationFromCurrentPower()` path used
-by power-driven input. Offline servers keep zero power and zero utilization.
+by power-driven input. An offline server is handled apart: it keeps zero
+utilization, and its delivered power is zero when it is offline by operator or
+initial status and `shutdownPowerWatts` while it is thermally `SHUTDOWN`. A
+server offline by operator command is skipped entirely, so its source is not read
+and its observed temperature is not written; a protection shutdown keeps
+receiving the observation, which is how recovery can be evaluated in this mode.
 Rack temperature input can come from fixed/manual values through
 `MapRackTemperatureInputSource` or from smooth deterministic backend simulation
 through `SimulatedRackTemperatureInputSource`.
@@ -359,28 +364,158 @@ linearly between `idlePowerWatts` and `maxPowerWatts`:
 idlePowerWatts + utilization * (maxPowerWatts - idlePowerWatts)
 ```
 
-If the server is `OFFLINE`, `Server.updatePowerConsumption()` leaves
-`currentPowerWatts` at `0.0f`.
+That expression is the *requested* power. `Server.updatePowerConsumption()` then
+applies the availability rule to obtain the delivered `currentPowerWatts`: `0.0`
+for a server offline by operator or initial status, `shutdownPowerWatts` while it
+is thermally `SHUTDOWN`, and the throttled cap while it is `THROTTLED`. Only the
+delivered value reaches cooling, temperature, energy and snapshots. See
+[Thermal protection](thermal-protection.md#availability-delivered-load-and-effective-power).
 
-In `POWER_DRIVEN`, `PowerInputSystem` sets `currentPowerWatts` directly from a
-`ServerPowerInputSource`. The backend then estimates utilization from the
-current power value so existing snapshots and health checks continue to receive
-a utilization value. The `ServerPowerInputSource` may be direct server-level
-input or a rack-level adapter.
+In `POWER_DRIVEN`, `PowerInputSystem` supplies the requested power from a
+`ServerPowerInputSource` and the same availability rule produces the delivered
+value. It does not call the source for an `OFFLINE` server; it writes a request
+of `0 W`, replacing whatever was stored, and the limit still yields the standby
+power for a thermally shut-down server. Writing a request and applying a limit
+are different operations: only the first changes what
+`Server.getRequestedPowerWatts()` reports.
+The backend then estimates utilization from the delivered power so existing
+snapshots and health checks continue to receive a utilization value. The
+`ServerPowerInputSource` may be direct server-level input or a rack-level
+adapter.
 
-`EnergyConsumptionSystem` accumulates energy in Wh:
+`EnergyConsumptionSystem` accumulates electrical energy in Wh from the delivered
+power of every installed server:
+
+```java
+double elapsedHours = tick.deltaSeconds() / 3600.0;
+double totalPowerWatts = datacenter.getServers().stream()
+        .mapToDouble(Server::getCurrentPowerWatts).sum();
+consumedEnergyWh += totalPowerWatts * elapsedHours;
+```
+
+Three properties of that sum matter to a consumer:
+
+- It iterates **every installed server**, with no online filter, so the standby
+  power of a thermally shut-down server is counted. Filtering by online status
+  would silently drop it.
+- Each `Server.getCurrentPowerWatts()` is a `float`, so the precision of the
+  origin value is single precision; the sum and the Wh accumulator are `double`.
+  Accumulating in `double` does not improve the per-server value, it only avoids
+  compounding the error of the addition over long runs. This is also why
+  `Datacenter.getTotalItPowerWatts()`, which accumulates in `float`, is not the
+  expression this system uses.
+- It accumulates simulated time, not real time. `reset()` returns the ledger to
+  `0.0 Wh` without rewinding the simulation clock.
+
+### Quantities and units
+
+Four different quantities appear in the captures and must not be mixed:
+
+| Quantity | Unit | Where |
+| --- | --- | --- |
+| Electrical power | W | `EnergyConsumptionSnapshot.totalItPowerWatts()`, `CoolingSnapshot.totalElectricalPowerWatts()`, `DatacenterOperationalSnapshot.currentItPowerWatts()` and `coolingPowerWatts()` |
+| Accumulated electrical energy | Wh, with kWh accessors | `EnergyConsumptionSnapshot.consumedEnergyWh()`, `FacilityEnergySnapshot.consumedItEnergyWh()` and its cooling and facility totals |
+| Thermal power | W | `CoolingZoneSnapshot.generatedHeatWatts()`, `availableCoolingCapacityWatts()`, `coolingDeficitWatts()` |
+| Integrated thermal energy | J | the coupled ledger in `CoupledRoomThermalSnapshot`, including `removedHeatJoules` and `energyBalanceResidualJoules()` |
+
+Thermal removal in watts or joules is not electricity consumed. The electrical
+cost of the cooling equipment is its own `ratedElectricalPowerWatts` while
+enabled, which is what reaches `coolingPowerWatts()` and the facility ledger.
+
+### Two IT accumulators
+
+Two systems integrate IT electricity, and they are deliberately separate:
+
+- `EnergyConsumptionSystem`, registered as the last stage of the tick, which
+  feeds `EnergyConsumptionSnapshot.consumedEnergyWh()`;
+- `CoupledRoomTemperatureSystem`, which keeps its own `consumedItEnergyWh` while
+  solving the coupled thermal step, together with separate room and rack cooling
+  accumulators, and publishes them as `FacilityEnergySnapshot`.
+
+They integrate the same delivered server power over the same ticks, so they are
+two views of one quantity, not two contributions. Adding
+`EnergyConsumptionSnapshot.consumedEnergyWh()` to
+`FacilityEnergySnapshot.consumedItEnergyWh()` double-counts the IT term; the
+facility total already includes it, as
+`consumedFacilityEnergyWh() = consumedItEnergyWh() + consumedCoolingEnergyWh()`.
+
+Because they are independent accumulators they must be reset together.
+`SimulationEngine.reset()` visits both registered systems, but a consumer that
+resets only one gets ledgers covering different intervals. The operational
+provider detects exactly that: when both captures are supplied it compares the
+two IT energies and rejects a difference above `1e-8 Wh + 1e-9` relative,
+reporting that the two systems must share the same integration and reset
+interval.
+
+### Facility power, PUE and partial information
+
+`DatacenterOperationalSnapshotProvider` combines the captures of one completed
+tick. Absence is not zero:
+
+- with no cooling capture at all, `coolingPowerWatts()`,
+  `totalFacilityPowerWatts()` and `pue()` are `NaN`. That says the information is
+  missing, not that cooling consumes nothing;
+- with a cooling capture whose units are all disabled, the electrical power is a
+  real `0.0 W` and the facility total equals the IT power.
+
+`FacilityEnergySnapshot` offers two different ratios, each with its own
+denominator:
 
 ```text
-consumedEnergyWh += datacenter.getTotalItPowerWatts() * (tick.deltaSeconds() / 3600.0)
+pue()       = (currentItPowerWatts + coolingPowerWatts()) / currentItPowerWatts
+energyPue() = consumedFacilityEnergyWh() / consumedItEnergyWh()
 ```
+
+`pue()` is instantaneous, built from the watts of that tick. `energyPue()` is
+cumulative, built from the energy integrated since the ledger last started. They
+answer different questions and become `NaN` under different conditions:
+
+- with cooling data available and zero cooling electricity, `pue()` is `1.0`
+  **only while IT power is positive**;
+- with zero instantaneous IT power, `pue()` is `NaN` because its denominator is
+  zero, even though `energyPue()` can still be defined from the IT energy already
+  accumulated;
+- with no accumulated IT energy, `energyPue()` is `NaN` regardless of the
+  instantaneous values.
+
+The two coincide whenever the facility-to-IT ratio stays the same, which is a
+weaker condition than constant loads. Two ticks of `1,000 W` IT with `200 W` of
+cooling and then `2,000 W` IT with `400 W` of cooling both give `pue()` and
+`energyPue()` of `1.20`, even though the electrical load doubled. When that
+ratio changes, instantaneous and cumulative PUE may differ.
+
+`DatacenterOperationalSnapshot.pue()` is the instantaneous form, and it is `NaN`
+both when no cooling data exists and when `currentItPowerWatts` is zero.
+
+Room and rack cooling are separate electrical origins and remain distinguishable:
+`roomCoolingPowerWatts` against `rackCoolingPowerWatts` in the facility ledger,
+and `roomCoolingSnapshot()` against `rackCoolingSnapshot()` in the operational
+view. A unit code may not appear in both captures. When both are present their
+electrical powers must add up to `coolingPowerWatts()`; when only one origin was
+captured, that partial value may be below the total but never above it, which is
+the partial-information contract: a consumer may publish what it has without
+claiming it is everything.
+
+Rack cooling is additionally bound to the thermal model: a rack cooling capture
+requires a room-air capture, because a local rack node rejects its heat either
+into the common room, `HeatRejectionDestination.ROOM`, or outside the modeled
+room, `EXTERNAL`. That choice changes where the heat goes, not the electricity
+consumed, so two runs can show identical facility energy and PUE with different
+room temperatures.
 
 ## Current Limits
 
 - Preliminary API.
-- Temperature is currently a simplified server-level internal model.
+- The per-server value is a simplified representative internal model. Room air
+  and local rack air are separate optional states, not that value; which of them
+  exists depends on the configuration. See
+  [which thermal model is in effect](temperature.md#which-thermal-model-is-in-effect)
+  for the combinations the backend accepts and the ones it rejects.
 - Cooling is a simplified zone-level model.
 - No detailed rack-to-rack thermal coupling.
-- No advanced electrical model.
+- No advanced electrical model: the electrical balance is the sum of delivered
+  server power plus the electrical power of the cooling equipment that was
+  captured, with no distribution losses, conversion efficiency or power factor.
 - No UI.
 - No result persistence.
 

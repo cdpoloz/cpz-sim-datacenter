@@ -407,14 +407,28 @@ Frames are not ticks. The frame rate only decides how often the timer is polled;
 from that moment, so a slow frame rate makes simulated time advance more slowly
 in real time, and never runs two steps at once or skips one.
 
+Three quantities are involved, each measured in its own unit. They are related
+through the pipeline above, not interchangeable: more frames per second do not
+shorten the timer period, and a shorter timer period does not change how much
+simulated time a step covers.
+
+| Quantity | Unit | Example |
+| --- | --- | --- |
+| Frame rate of the view | frames per second | the draw loop that calls `poll()` |
+| Timer period, real | milliseconds | `simulation.timer.base-period-ms` divided by the speed factor |
+| Tick duration and elapsed time, simulated | seconds | `tick.deltaSeconds()`, `tick.elapsedSeconds()` |
+
 Pause and speed act on the real-time timer only:
 
-- pausing stops the polling, so no step happens and no simulated time passes;
-  the simulated clock is not rewound and the recorded history is untouched;
+- pausing stops the *pulse*, not the polling. In RUNTIME, `RuntimeView.draw()`
+  calls `clock.poll()` on every frame whether or not the simulation is running;
+  a stopped `RuntimeClock` simply never returns `true`, so no step happens and no
+  simulated time passes. The simulated clock is not rewound and the recorded
+  history is untouched;
 - polling and pulses are not the same thing: the draw loop polls the timer on
   every frame, and the timer emits a pulse only on a poll that finds its period
-  elapsed. Polling more often than the period produces no extra pulse, and one
-  pulse is one `engine.step()`;
+  elapsed **and** the timer running. Polling more often than the period produces
+  no extra pulse, and one pulse is one `engine.step()`;
 - with sixty simulated seconds per tick and a base period of `1000 ms`, `x1` is
   nominally one pulse per real second: one tick, that is sixty simulated seconds,
   per real second;
@@ -429,10 +443,11 @@ Pause and speed act on the real-time timer only:
   `tick.deltaSeconds()`, which stays at the configured sixty simulated seconds,
   the energy integrated in a step, or the thermal result.
 
-Keep the units apart when displaying them: frames per second and timer periods
-are real milliseconds, while tick duration and elapsed time are simulated
-seconds. To change the simulated resolution, change the `SimulationClock`
-duration before registering the composition, not the timer period.
+Label each of them with its own unit when displaying them: the draw rate in
+frames per second, the timer period in real milliseconds, and the step duration
+and elapsed time in simulated seconds. To change the simulated resolution, change
+the `SimulationClock` duration before registering the composition, not the timer
+period.
 
 ## Recording completed ticks
 
@@ -557,11 +572,15 @@ Step 3 is what runs once per tick, and the stage that runs it depends on the
 route:
 
 - on the uncoupled route a cooling coordination stage runs after the
-  authoritative input of the tick and immediately before the thermal update, or
-  last on `TEMPERATURE_DRIVEN`, which has no separate thermal update. It reads
-  the current server power as heat loads, executes `CoolingSystem` for that tick,
-  and installs the resulting snapshot as the thermal reference, which the
-  temperature update consumes where there is one;
+  authoritative input of the tick and immediately before the thermal update. It
+  reads the current server power as heat loads, executes `CoolingSystem` for that
+  tick, and installs the resulting snapshot as the thermal reference the
+  temperature update then consumes;
+- on `TEMPERATURE_DRIVEN` that same stage follows `RackTemperatureInputSystem`
+  and precedes `ServerHealthSystem` and `EnergyConsumptionSystem`. There is no
+  second thermal update: the observed temperature written by the input system is
+  the temperature of the tick, and the installed reference is not consumed to
+  recompute it;
 - with the coupled room-air model there is no separate stage.
   `CoupledRoomTemperatureSystem` performs the thermal update and captures its own
   cooling inside that single stage.
@@ -573,11 +592,15 @@ and is empty before the first step and after `engine.reset()`. Wired as
 same capture in the recorded step snapshot.
 
 Only a consumer that does **not** register the composition runs step 3 itself,
-once per tick, between the authoritative input and the thermal update, through
-`ServerHeatLoadProvider.createHeatLoads()` and `CoolingSystem.tick(new
-CoolingTickInput(tick.index(), tick.deltaSeconds(), heatLoads))`, or through
-`CoolingSnapshotCoordinator` with `DatacenterCoolingTickInputProvider`. Those
-calls belong to that manual route alone: issuing them against a registered
+once per tick, through `ServerHeatLoadProvider.createHeatLoads()` and
+`CoolingSystem.tick(new CoolingTickInput(tick.index(), tick.deltaSeconds(),
+heatLoads))`, or through `CoolingSnapshotCoordinator` with
+`DatacenterCoolingTickInputProvider`. Place that call where the route puts it:
+after the authoritative input and before the thermal update on the power-derived
+routes, and after `RackTemperatureInputSystem` and before health and energy on
+`TEMPERATURE_DRIVEN`, where no thermal update follows it. The coupled room-air
+model needs none of this, because its single stage already captures its cooling.
+These calls belong to the manual route alone: issuing them against a registered
 composition would update cooling a second time within the same tick.
 
 Dedicated rack equipment is controlled through
@@ -732,8 +755,12 @@ Slot state should be represented as:
 - declared slot without an installed server: empty slot
 - installed server with `OFFLINE` status: server present but powered off or not operational
 
-`OFFLINE` has priority over health evaluation and is never changed automatically
-to `OK` or `ALERT`.
+`OFFLINE` has priority over health evaluation: `ServerHealthSystem` never
+changes it to `OK` or `ALERT`, and only clears its alert reasons. That is a
+statement about health evaluation, not about availability. Thermal protection is
+a different owner and can bring a `SHUTDOWN` server back to `OK` once its
+recovery conditions hold, so a UI should not present `OFFLINE` as permanent; see
+[Thermal protection](thermal-protection.md).
 
 Snapshots contain installed servers only. Empty slots come from
 `Rack.getSlotCodes()` combined with `Datacenter.getServer(...)`.
