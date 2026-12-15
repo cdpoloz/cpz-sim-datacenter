@@ -245,32 +245,88 @@ public final class CoolingSystem {
      * partition each supply unit's flow and capacity across the room.
      */
     public List<RoomAirCoolingPath> roomAirCoolingPaths() {
-        List<RoomAirCoolingPath> paths = new ArrayList<>();
-        double volumetricCapacity = configuration.options().airVolumetricHeatCapacityJoulesPerCubicMeterKelvin();
-        for (CoolingUnitDefinition unit : configuration.units()) {
-            double totalWeight = unit.influences().stream().mapToDouble(CoolingZoneInfluence::weight).sum();
-            if (Math.abs(totalWeight - 1.0) > 1e-9)
-                throw new IllegalArgumentException("coupled room model requires cooling influence weights to sum to 1: " + unit.code());
-        }
-        for (CoolingZoneDefinition zone : configuration.zones()) {
-            ZoneCoolingResources resources = calculateZoneCoolingResources(zone.code());
-            double recirculation = calculateTargetRecirculationFraction(
-                    resources.supplyAirflowCubicMetersPerSecond(), resources.exhaustAirflowCubicMetersPerSecond());
-            for (CoolingUnitDefinition unit : configuration.units()) {
-                if (!(unit instanceof SupplyCoolingUnitDefinition supply) || !isEnabled(unit.code())) continue;
-                double weight = influenceWeightFor(unit, zone.code());
-                if (weight == 0.0) continue;
-                paths.add(new RoomAirCoolingPath(
-                        volumetricCapacity * supply.ratedAirflowCubicMetersPerSecond() * weight * (1.0 - recirculation),
-                        supply.supplyAirTemperatureCelsius(), supply.ratedCoolingCapacityWatts() * weight));
-            }
-        }
-        return List.copyOf(paths);
+        return captureCoupledRoomCooling().paths();
     }
 
     /** Reads unit state without advancing any thermal state. */
     public List<CoolingUnitSnapshot> currentUnitSnapshots() {
         return List.copyOf(createUnitSnapshots());
+    }
+
+    /**
+     * Captures the room cooling equipment for one coupled tick, requiring the
+     * influence weights of every unit to partition the room.
+     *
+     * <p>The coupled model consumes a single capture per tick, so this
+     * requirement applies to it alone. Standalone operations such as
+     * {@link #tick(CoolingTickInput)} and
+     * {@link #snapshotForMixedRoom(CoolingTickInput, double)} keep accepting
+     * other distributions.</p>
+     *
+     * @return immutable capture of the current equipment state
+     *
+     * @throws IllegalArgumentException if the influence weights of a unit do not
+     *         sum to 1
+     */
+    RoomCoolingTickCapture captureCoupledRoomCooling() {
+        for (CoolingUnitDefinition unit : configuration.units()) {
+            double totalWeight = unit.influences().stream().mapToDouble(CoolingZoneInfluence::weight).sum();
+            if (Math.abs(totalWeight - 1.0) > 1e-9)
+                throw new IllegalArgumentException("coupled room model requires cooling influence weights to sum to 1: " + unit.code());
+        }
+        return captureRoomCooling();
+    }
+
+    /**
+     * Captures unit states, zone resources, recirculation targets and cold-air
+     * paths without advancing any thermal state.
+     *
+     * <p>The operational state of each unit is read exactly once, while its
+     * snapshot is created. Zone resources, recirculation and paths then derive
+     * their enablement from those snapshots, indexed in configuration order, so
+     * nothing after {@link #createUnitSnapshots()} consults mutable state. The
+     * immutable definitions remain the source of weights, nominal parameters and
+     * temperatures.</p>
+     *
+     * @return immutable capture of the current equipment state
+     */
+    private RoomCoolingTickCapture captureRoomCooling() {
+        List<CoolingUnitSnapshot> unitSnapshots = createUnitSnapshots();
+        boolean[] enabled = enabledFlagsOf(unitSnapshots);
+        double volumetricCapacity = configuration.options().airVolumetricHeatCapacityJoulesPerCubicMeterKelvin();
+        List<CoolingUnitDefinition> units = configuration.units();
+        List<RoomCoolingTickCapture.Zone> zones = new ArrayList<>();
+        for (CoolingZoneDefinition zone : configuration.zones()) {
+            ZoneCoolingResources resources = calculateZoneCoolingResources(zone.code(), enabled);
+            double recirculation = calculateTargetRecirculationFraction(
+                    resources.supplyAirflowCubicMetersPerSecond(), resources.exhaustAirflowCubicMetersPerSecond());
+            List<RoomAirCoolingPath> paths = new ArrayList<>();
+            for (int index = 0; index < units.size(); index++) {
+                if (!(units.get(index) instanceof SupplyCoolingUnitDefinition supply) || !enabled[index]) continue;
+                double weight = influenceWeightFor(units.get(index), zone.code());
+                if (weight == 0.0) continue;
+                paths.add(new RoomAirCoolingPath(
+                        volumetricCapacity * supply.ratedAirflowCubicMetersPerSecond() * weight * (1.0 - recirculation),
+                        supply.supplyAirTemperatureCelsius(), supply.ratedCoolingCapacityWatts() * weight));
+            }
+            zones.add(new RoomCoolingTickCapture.Zone(zone.code(), resources.supplyAirflowCubicMetersPerSecond(),
+                    resources.exhaustAirflowCubicMetersPerSecond(), resources.availableCoolingCapacityWatts(),
+                    recirculation, paths));
+        }
+        return RoomCoolingTickCapture.of(unitSnapshots, zones);
+    }
+
+    /**
+     * Returns the enablement of the captured snapshots, aligned by index with
+     * {@link CoolingConfiguration#units()}.
+     *
+     * @param unitSnapshots snapshots created in configuration order
+     * @return enablement per configured unit
+     */
+    private static boolean[] enabledFlagsOf(List<CoolingUnitSnapshot> unitSnapshots) {
+        boolean[] enabled = new boolean[unitSnapshots.size()];
+        for (int index = 0; index < enabled.length; index++) enabled[index] = unitSnapshots.get(index).enabled();
+        return enabled;
     }
 
     /**
@@ -280,29 +336,47 @@ public final class CoolingSystem {
      * the coupled ledger separately records energy integrated over the tick.
      */
     public CoolingSnapshot snapshotForMixedRoom(CoolingTickInput input, double temperatureCelsius) {
+        requireMixedRoomProjectionInputs(input, temperatureCelsius);
+        return snapshotForMixedRoom(captureRoomCooling(), input, temperatureCelsius);
+    }
+
+    /**
+     * Projects the tick loads of {@code input} onto the equipment already
+     * captured for this tick, at the final mixed-room air temperature.
+     *
+     * <p>Available capacity, deficit, airflow and recirculation are the ones
+     * frozen in the capture, so the projection describes the same equipment the
+     * solver used.</p>
+     *
+     * @param capture equipment captured at the start of the tick
+     * @param input thermal load processed during the tick
+     * @param temperatureCelsius final mixed-room air temperature
+     * @return immutable cooling snapshot
+     *
+     * @throws NullPointerException if {@code capture} or {@code input} is
+     *         {@code null}
+     * @throws IllegalArgumentException if {@code temperatureCelsius} is not
+     *         finite, or if a heat load references a server location not
+     *         assigned to any configured cooling zone
+     */
+    CoolingSnapshot snapshotForMixedRoom(RoomCoolingTickCapture capture, CoolingTickInput input, double temperatureCelsius) {
+        Objects.requireNonNull(capture, "capture must not be null");
+        requireMixedRoomProjectionInputs(input, temperatureCelsius);
+        Map<String, Double> loads = aggregateGeneratedHeatByZone(input.serverHeatLoads());
+        List<CoolingZoneSnapshot> zones = new ArrayList<>();
+        for (RoomCoolingTickCapture.Zone zone : capture.zones()) {
+            double removal = zone.removedHeatWatts(temperatureCelsius);
+            zones.add(new CoolingZoneSnapshot(zone.zoneCode(), loads.get(zone.zoneCode()), zone.availableCoolingCapacityWatts(),
+                    removal, Math.max(0.0, loads.get(zone.zoneCode()) - removal), zone.supplyAirflowCubicMetersPerSecond(),
+                    zone.exhaustAirflowCubicMetersPerSecond(), temperatureCelsius, temperatureCelsius, zone.recirculationFraction()));
+        }
+        return new CoolingSnapshot(input.tickIndex(), capture.unitSnapshots(), zones);
+    }
+
+    private static void requireMixedRoomProjectionInputs(CoolingTickInput input, double temperatureCelsius) {
         Objects.requireNonNull(input, "input must not be null");
         if (!Double.isFinite(temperatureCelsius))
             throw new IllegalArgumentException("mixed-room temperature must be finite");
-        Map<String, Double> loads = aggregateGeneratedHeatByZone(input.serverHeatLoads());
-        List<CoolingZoneSnapshot> zones = new ArrayList<>();
-        for (CoolingZoneDefinition zone : configuration.zones()) {
-            ZoneCoolingResources resources = calculateZoneCoolingResources(zone.code());
-            double recirculation = calculateTargetRecirculationFraction(
-                    resources.supplyAirflowCubicMetersPerSecond(), resources.exhaustAirflowCubicMetersPerSecond());
-            double removal = 0.0;
-            for (CoolingUnitDefinition unit : configuration.units()) {
-                if (!(unit instanceof SupplyCoolingUnitDefinition supply) || !isEnabled(unit.code())) continue;
-                double weight = influenceWeightFor(unit, zone.code());
-                double conductance = configuration.options().airVolumetricHeatCapacityJoulesPerCubicMeterKelvin()
-                        * supply.ratedAirflowCubicMetersPerSecond() * weight * (1.0 - recirculation);
-                removal += new RoomAirCoolingPath(conductance, supply.supplyAirTemperatureCelsius(),
-                        supply.ratedCoolingCapacityWatts() * weight).removedHeatWatts(temperatureCelsius);
-            }
-            zones.add(new CoolingZoneSnapshot(zone.code(), loads.get(zone.code()), resources.availableCoolingCapacityWatts(),
-                    removal, Math.max(0.0, loads.get(zone.code()) - removal), resources.supplyAirflowCubicMetersPerSecond(),
-                    resources.exhaustAirflowCubicMetersPerSecond(), temperatureCelsius, temperatureCelsius, recirculation));
-        }
-        return new CoolingSnapshot(input.tickIndex(), currentUnitSnapshots(), zones);
     }
 
     private List<CoolingUnitSnapshot> createUnitSnapshots() {
@@ -378,13 +452,38 @@ public final class CoolingSystem {
         );
     }
 
+    /**
+     * Calculates zone resources from the live operational state.
+     *
+     * <p>Used by the non-coupled consumers, which keep consulting that state on
+     * every call, as they did before the capture existed.</p>
+     *
+     * @param zoneCode cooling-zone code
+     * @return airflow, capacity and weighted supply temperature of the zone
+     */
     private ZoneCoolingResources calculateZoneCoolingResources(String zoneCode) {
+        List<CoolingUnitDefinition> units = configuration.units();
+        boolean[] enabled = new boolean[units.size()];
+        for (int index = 0; index < enabled.length; index++) enabled[index] = stateOf(units.get(index).code()).enabled();
+        return calculateZoneCoolingResources(zoneCode, enabled);
+    }
+
+    /**
+     * Shared resource calculation over an already resolved enablement.
+     *
+     * @param zoneCode cooling-zone code
+     * @param enabled enablement per configured unit, in configuration order
+     * @return airflow, capacity and weighted supply temperature of the zone
+     */
+    private ZoneCoolingResources calculateZoneCoolingResources(String zoneCode, boolean[] enabled) {
         double supplyAirflow = 0.0;
         double exhaustAirflow = 0.0;
         double availableCoolingCapacity = 0.0;
         double supplyTemperatureAirflowProduct = 0.0;
-        for (CoolingUnitDefinition definition : configuration.units()) {
-            if (!stateOf(definition.code()).enabled()) continue;
+        List<CoolingUnitDefinition> units = configuration.units();
+        for (int index = 0; index < units.size(); index++) {
+            if (!enabled[index]) continue;
+            CoolingUnitDefinition definition = units.get(index);
             double influenceWeight = influenceWeightFor(definition, zoneCode);
             if (influenceWeight == 0.0) continue;
             double influencedAirflow = definition.ratedAirflowCubicMetersPerSecond() * influenceWeight;

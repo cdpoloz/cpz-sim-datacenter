@@ -42,6 +42,12 @@ import java.util.Optional;
  * cooling below supply temperature in an otherwise unforced room. This is a
  * mixed-air approximation: optional local rack nodes exchange heat with the
  * common room node; it is not a spatial inlet/hot-aisle model.</p>
+ *
+ * <p>Each update takes a single {@link RoomCoolingTickCapture} of the room
+ * equipment before integrating. That capture provides the room electrical
+ * power, the cold-air paths handed to the solver and the published projection,
+ * so one tick never mixes equipment states. Commands applied after the capture
+ * take effect on the following tick.</p>
  */
 public final class CoupledRoomTemperatureSystem implements Simulatable {
 
@@ -147,10 +153,11 @@ public final class CoupledRoomTemperatureSystem implements Simulatable {
                 throw new IllegalArgumentException("server power must be finite and >= 0");
             totalPower += power[i];
         }
-        double roomElectricalPower = coolingSystem.map(system -> system.currentUnitSnapshots().stream()
-                .mapToDouble(unit -> unit.currentElectricalPowerWatts()).sum()).orElse(0.0);
+        // One capture of the room equipment serves the electrical ledger, the solver and the published projection.
+        Optional<RoomCoolingTickCapture> roomCooling = coolingSystem.map(CoolingSystem::captureCoupledRoomCooling);
+        double roomElectricalPower = roomCooling.map(RoomCoolingTickCapture::totalElectricalPowerWatts).orElse(0.0);
         requireFinite(roomElectricalPower);
-        List<RoomAirCoolingPath> paths = coolingSystem.map(CoolingSystem::roomAirCoolingPaths).orElse(List.of());
+        List<RoomAirCoolingPath> paths = roomCooling.map(RoomCoolingTickCapture::paths).orElse(List.of());
         List<RackCoolingUnitDefinition> rackUnits = rackCoolingSystem.map(system -> system.configuration().units()).orElse(List.of());
         int rackCount = rackUnits.size();
         double[] rackAir = new double[rackCount];
@@ -311,8 +318,7 @@ public final class CoupledRoomTemperatureSystem implements Simulatable {
         }
         final double finalRoom = room;
         CoolingSnapshot coolingSnapshot = coolingSystem.map(system -> system.snapshotForMixedRoom(
-                new CoolingTickInput(tick.index(), duration, servers.stream()
-                        .map(server -> new ServerHeatLoad(server.getLocation(), server.getCurrentPowerWatts())).toList()),
+                roomCooling.orElseThrow(), new CoolingTickInput(tick.index(), duration, capturedHeatLoads(servers, power)),
                 finalRoom)).orElse(null);
         // Publish only after every calculation and snapshot validation succeeds.
         for (int i = 0; i < count; i++) serverTemperatures.setTemperatureCelsiusAt(servers.get(i).getLocation(), temperatures[i]);
@@ -327,6 +333,14 @@ public final class CoupledRoomTemperatureSystem implements Simulatable {
 
     private static void requireFinite(double value) {
         if (!Double.isFinite(value)) throw new IllegalArgumentException("coupled thermal calculation must remain finite");
+    }
+
+    /** Zone loads come from the powers captured at the start of the tick, never from a second live read. */
+    private static List<ServerHeatLoad> capturedHeatLoads(List<Server> servers, double[] powerWatts) {
+        List<ServerHeatLoad> heatLoads = new ArrayList<>(servers.size());
+        for (int i = 0; i < servers.size(); i++)
+            heatLoads.add(new ServerHeatLoad(servers.get(i).getLocation(), powerWatts[i]));
+        return heatLoads;
     }
 
     /** Read-only local air temperatures; no fallback to server or room averages. */
