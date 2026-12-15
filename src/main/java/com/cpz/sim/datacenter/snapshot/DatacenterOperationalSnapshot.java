@@ -20,6 +20,16 @@ import java.util.stream.Collectors;
  * cooling units. Cooling power, total facility power and PUE are represented
  * by {@link Double#NaN} until a cooling system is available.</p>
  *
+ * <p>Electrical figures must agree per origin, not only in aggregate. Every
+ * cooling capture present in this snapshot is contrasted with the origin that
+ * reports it: against its own field of {@link FacilityEnergySnapshot} when the
+ * breakdown exists, and otherwise against {@code coolingPowerWatts}, whose
+ * whole value the captures must explain only when both origins are present.
+ * A capture that is absent states nothing about its origin and is never read as
+ * zero watts, so historical views built with partial detail stay valid. Watts
+ * are never derived from heat extraction, and accumulated Wh are never rebuilt
+ * from the power of a single instant.</p>
+ *
  * @author CPZ
  */
 public record DatacenterOperationalSnapshot(
@@ -143,6 +153,12 @@ public record DatacenterOperationalSnapshot(
                 coolingPowerWatts,
                 totalFacilityPowerWatts,
                 pue
+        );
+        validateCoolingPowerOrigins(
+                roomCoolingSnapshot,
+                rackCoolingSnapshot,
+                facilityEnergySnapshot,
+                coolingPowerWatts
         );
     }
 
@@ -379,6 +395,62 @@ public record DatacenterOperationalSnapshot(
         double expectedPue = totalFacilityPowerWatts / currentItPowerWatts;
         if (!nearlyEqual(pue, expectedPue))
             throw new IllegalArgumentException("pue must equal totalFacilityPowerWatts divided by currentItPowerWatts");
+    }
+
+    /**
+     * Cross-checks the electrical power of every available cooling capture with
+     * the origin that reports it.
+     *
+     * <p>With a {@link FacilityEnergySnapshot} each present capture is compared
+     * with its own field, so a breakdown that merely adds up to the right
+     * aggregate is rejected. Without one, the captures are contrasted with the
+     * operational cooling total: their sum must match it when both origins are
+     * captured, and a single capture may never exceed it.</p>
+     *
+     * <p>An absent capture states nothing about its origin and is never read as
+     * zero watts, which keeps historical views with partial detail valid. A
+     * cooling total of {@link Double#NaN} offers nothing to contrast.</p>
+     *
+     * @param roomCoolingSnapshot room cooling capture of this tick, if any
+     * @param rackCoolingSnapshot rack cooling capture of this tick, if any
+     * @param facilityEnergySnapshot electrical ledger of this tick, if any
+     * @param coolingPowerWatts aggregate cooling power of this snapshot
+     *
+     * @throws IllegalArgumentException if a capture contradicts its origin
+     */
+    private static void validateCoolingPowerOrigins(
+            Optional<CoolingSnapshot> roomCoolingSnapshot,
+            Optional<RackCoolingSnapshot> rackCoolingSnapshot,
+            Optional<FacilityEnergySnapshot> facilityEnergySnapshot,
+            double coolingPowerWatts
+    ) {
+        boolean hasRoomCapture = roomCoolingSnapshot.isPresent();
+        boolean hasRackCapture = rackCoolingSnapshot.isPresent();
+        if (!hasRoomCapture && !hasRackCapture) return;
+        double roomPowerWatts = roomCoolingSnapshot.map(CoolingSnapshot::totalElectricalPowerWatts).orElse(0.0);
+        double rackPowerWatts = rackCoolingSnapshot.map(RackCoolingSnapshot::totalElectricalPowerWatts).orElse(0.0);
+        if (facilityEnergySnapshot.isPresent()) {
+            FacilityEnergySnapshot energy = facilityEnergySnapshot.orElseThrow();
+            if (hasRoomCapture && !nearlyEqual(roomPowerWatts, energy.roomCoolingPowerWatts()))
+                throw new IllegalArgumentException("room cooling capture power does not match the facility room origin: capture="
+                        + roomPowerWatts + " W, facility=" + energy.roomCoolingPowerWatts() + " W");
+            if (hasRackCapture && !nearlyEqual(rackPowerWatts, energy.rackCoolingPowerWatts()))
+                throw new IllegalArgumentException("rack cooling capture power does not match the facility rack origin: capture="
+                        + rackPowerWatts + " W, facility=" + energy.rackCoolingPowerWatts() + " W");
+            return;
+        }
+        if (Double.isNaN(coolingPowerWatts)) return;
+        if (hasRoomCapture && hasRackCapture) {
+            if (!nearlyEqual(roomPowerWatts + rackPowerWatts, coolingPowerWatts))
+                throw new IllegalArgumentException("room and rack cooling captures must add up to coolingPowerWatts: room="
+                        + roomPowerWatts + " W, rack=" + rackPowerWatts + " W, total=" + coolingPowerWatts + " W");
+            return;
+        }
+        String origin = hasRoomCapture ? "room" : "rack";
+        double capturedPowerWatts = hasRoomCapture ? roomPowerWatts : rackPowerWatts;
+        if (capturedPowerWatts - coolingPowerWatts > POWER_EPSILON)
+            throw new IllegalArgumentException(origin + " cooling capture power exceeds coolingPowerWatts: capture="
+                    + capturedPowerWatts + " W, total=" + coolingPowerWatts + " W");
     }
 
     private static boolean nearlyEqual(double left, double right) {
