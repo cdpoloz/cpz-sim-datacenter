@@ -5,6 +5,7 @@ import com.cpz.sim.datacenter.config.definition.RoomScopedDatacenterDefinition;
 import com.cpz.sim.datacenter.config.validation.DatacenterConfigValidationException;
 import com.cpz.sim.datacenter.model.Datacenter;
 import com.cpz.sim.datacenter.model.RoomCode;
+import com.cpz.sim.datacenter.workload.WorkloadSource;
 
 import java.time.Duration;
 import java.util.Collections;
@@ -46,7 +47,8 @@ import java.util.Objects;
  *
  * <p>Assembling advances nothing: no {@code step()}, no {@code reset()}, no sample read and no history
  * recorded. Every session is returned at tick index {@code 0} with zero elapsed time, and the first
- * advance is the consumer's decision. Coordinating those advances belongs to MS04.
+ * advance is the consumer's decision. Coordinating those advances is the work of
+ * {@link DatacenterSiteCoordinator}, which owns the sessions this factory returns.
  *
  * @author CPZ
  */
@@ -54,6 +56,30 @@ final class DatacenterSiteSessionFactory {
 
     private final DatacenterSiteFactory modelFactory = new DatacenterSiteFactory();
     private final RoomInputSourceFactory inputSourceFactory = new RoomInputSourceFactory();
+    private final WorkloadReadObserver workloadReadObserver;
+
+    /** Assembles unobserved sessions, which is what every normal path uses. */
+    DatacenterSiteSessionFactory() {
+        this.workloadReadObserver = null;
+    }
+
+    /**
+     * Assembles sessions whose workload reads are reported to an observer.
+     *
+     * <p>The sources themselves are still built by {@link RoomInputSourceFactory} and by nothing else,
+     * with the same factors, seeds, power split, power cache and thermal modes: the observer is not
+     * asked for a source and cannot replace one. Each room's real source is simply wrapped, inside this
+     * factory, in an {@link ObservedWorkloadSource} that reports the room and the tick by value and
+     * keeps the real source private. Rooms whose mode uses no workload source are left untouched.
+     *
+     * @param workloadReadObserver observer notified on every effective workload read
+     *
+     * @throws NullPointerException if {@code workloadReadObserver} is {@code null}
+     */
+    DatacenterSiteSessionFactory(WorkloadReadObserver workloadReadObserver) {
+        this.workloadReadObserver = Objects.requireNonNull(
+                workloadReadObserver, "workloadReadObserver cannot be null");
+    }
 
     /**
      * Assembles the sessions of a site.
@@ -97,6 +123,18 @@ final class DatacenterSiteSessionFactory {
     }
 
     /**
+     * Returns the source a room will read from: the real one, or the real one under observation.
+     *
+     * <p>Without an observer nothing is wrapped and nothing is paid per sample, which is the normal
+     * path. A mode that uses no workload source stays at {@code null}, because there is no read to
+     * report.
+     */
+    private WorkloadSource observed(RoomCode room, WorkloadSource source) {
+        if (workloadReadObserver == null || source == null) return source;
+        return new ObservedWorkloadSource(room, source, workloadReadObserver);
+    }
+
+    /**
      * Assembles one room, adding its position and code to a failure of this stage.
      *
      * <p>The catch covers only this room's own sources and session. A failure that already carries its
@@ -113,7 +151,7 @@ final class DatacenterSiteSessionFactory {
         try {
             RoomInputSources sources = inputSourceFactory.create(room, model, seedPolicy);
             return new RoomSimulationSession(room, model, timeStep,
-                    sources.workloadSource(), sources.serverPowerInputSource());
+                    observed(room.roomCode(), sources.workloadSource()), sources.serverPowerInputSource());
         } catch (DatacenterBuildException exception) {
             throw exception;
         } catch (RuntimeException exception) {

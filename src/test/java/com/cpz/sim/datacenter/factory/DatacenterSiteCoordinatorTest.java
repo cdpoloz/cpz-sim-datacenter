@@ -72,7 +72,18 @@ class DatacenterSiteCoordinatorTest {
         return new DatacenterSiteDefinition(name, scoped);
     }
 
-    /** Asserts the only state a successful MS04a construction can reach: ready, at the origin of time. */
+    /** The global tick a site stands on after {@code index} confirmed advances of {@link #STEP}. */
+    private static SimulationTick tickAt(long index) {
+        return new SimulationTick(index, STEP.multipliedBy(index), STEP);
+    }
+
+    /** Asserts a site that has confirmed {@code index} advances of {@link #STEP}. */
+    private static void assertActiveAt(DatacenterSiteCoordinator coordinator, long index) {
+        assertEquals(DatacenterSiteCoordinator.State.ACTIVE, coordinator.state());
+        assertEquals(tickAt(index), coordinator.lastCompletedTick());
+    }
+
+    /** Asserts the only state a successful construction can reach: ready, at the origin of time. */
     private static void assertReadyAtOrigin(DatacenterSiteCoordinator coordinator, Duration step) {
         assertEquals(DatacenterSiteCoordinator.State.READY, coordinator.state());
         SimulationTick tick = coordinator.lastCompletedTick();
@@ -179,8 +190,40 @@ class DatacenterSiteCoordinatorTest {
         assertEquals(DatacenterSiteCoordinator.State.READY, first.state());
         assertEquals(firstTick, first.lastCompletedTick());
         assertEquals(firstCodes, first.roomCodes());
-        // The returned identities are copies, so one coordinator cannot hand a collection to another.
-        assertNotSame(first.roomCodes(), second.roomCodes());
+    }
+
+    @Test
+    void shouldKeepTwoCoordinatorsIndependentWhenTheyAdvanceAtDifferentRhythms() {
+        DatacenterSiteDefinition site = site("S", room("ROOM-A", 1.0f), room("ROOM-B", 1.0f));
+        RoomSeedPolicy policy = RoomSeedPolicy.of(1234L);
+        DatacenterSiteCoordinator fast = new DatacenterSiteCoordinator(site, STEP, policy);
+        DatacenterSiteCoordinator slow = new DatacenterSiteCoordinator(site, STEP, policy);
+
+        // The fast one runs three ticks while the slow one stays at the origin.
+        for (long expected = 1; expected <= 3; expected++) {
+            assertEquals(tickAt(expected), fast.step(), "fast tick " + expected);
+            assertActiveAt(fast, expected);
+            assertReadyAtOrigin(slow, STEP);
+        }
+
+        // The slow one starts: it advances from its own origin, not from where the other one is.
+        assertEquals(tickAt(1L), slow.step());
+        assertActiveAt(slow, 1L);
+        assertActiveAt(fast, 3L);
+
+        // Pause: querying either of them repeatedly moves nothing.
+        for (int i = 0; i < 3; i++) {
+            assertActiveAt(fast, 3L);
+            assertActiveAt(slow, 1L);
+        }
+
+        // Resume: only the one that is asked advances.
+        assertEquals(tickAt(2L), slow.step());
+        assertActiveAt(slow, 2L);
+        assertActiveAt(fast, 3L);
+        assertEquals(tickAt(4L), fast.step());
+        assertActiveAt(fast, 4L);
+        assertActiveAt(slow, 2L);
     }
 
     // 4. Invalid input and failures

@@ -19,11 +19,16 @@ import java.util.Map;
  * each instance assembles its own, so two coordinators built from the same arguments own two disjoint
  * sets of models, engines, compositions and input sources.
  *
- * <h2>What this phase does</h2>
+ * <h2>Construction and advance</h2>
  * <p>Construction ends with the site ready at the origin of its logical time and with every room
- * standing still. Nothing is advanced: no {@code step()}, no {@code reset()}, no sample read, no capture
- * and no history recorded. The arguments are kept as received, so a later phase can rebuild every
- * session from the original definition, the step and the policy, without reading a file again.
+ * standing still: nothing is advanced, no sample is read, no capture is taken and no history recorded.
+ * From there, {@link #step()} advances the whole site exactly one tick, and it is the only way the site
+ * moves. The arguments are kept as received, so a later phase can rebuild every session from the
+ * original definition, the step and the policy, without reading a file again.
+ *
+ * <p><b>Sequential and single-threaded.</b> One {@code step()} visits the rooms one after another, in
+ * declaration order, on the calling thread. There is no parallelism, no speculative execution and no
+ * second engine, and an instance must be used from a single thread: nothing here is synchronized.
  *
  * <h2>Global time and the meaning of tick zero</h2>
  * <p>{@link #lastCompletedTick()} is the logical time of the <em>site</em>: the last global advance that
@@ -34,17 +39,28 @@ import java.util.Map;
  * the same duration every room advances with.
  *
  * <p>Foundation advances a clock before it runs the systems, so equal indices never prove that a tick
- * finished. That is precisely why the site keeps its own value instead of reading one of the rooms.
+ * finished: a room can fail with its own clock already standing on the requested tick. That is why the
+ * site keeps its own value instead of reading one of the rooms, and why only a complete, verified
+ * traversal confirms it.
  *
  * <h2>States</h2>
- * <p>{@link State} declares the three states of the site. A successful construction can only reach
- * {@link State#READY}: {@link State#ACTIVE} and {@link State#FAILED} are reachable only through an
- * advance, which does not exist yet. A failed construction produces no coordinator at all; it throws,
- * exactly as the assembly stage does, and never a {@code FAILED} instance.
+ * <p>{@link State} declares the three states of the site. A successful construction reaches
+ * {@link State#READY}; the first successful advance reaches {@link State#ACTIVE} and later ones keep it;
+ * a failing attempt reaches {@link State#FAILED} and stops the site. A failed <em>construction</em>
+ * produces no coordinator at all: it throws, exactly as the assembly stage does, and never a
+ * {@code FAILED} instance.
  *
- * <h2>Limits of MS04a</h2>
- * <p>Advancing the site, operational transitions, publishing results, execution diagnostics, restart,
- * snapshots, history and replay are not part of this phase. This class stays internal to the package.
+ * <h2>Confirming time is not undoing work</h2>
+ * <p>Confirming the global tick and restoring internal state are different things, and this class only
+ * does the first. When an attempt fails, the rooms that already advanced keep their mutated models and
+ * their moved clocks, and the failing room keeps whatever its systems left behind: there is no rollback,
+ * no retry and no compensation. What is protected is the <em>published</em> logical time, which stays on
+ * the last tick that completed everywhere. Recovering a desynchronized site is not possible here.
+ *
+ * <h2>Limits of this phase</h2>
+ * <p>The observable guarantee is the state and the confirmed tick, and nothing else. Structured
+ * diagnostics and a specific exception, rebuilding, snapshots and their publication, history and replay
+ * are not part of it. This class stays internal to the package.
  *
  * @author CPZ
  */
@@ -53,10 +69,10 @@ final class DatacenterSiteCoordinator {
     /**
      * Lifecycle of a site.
      *
-     * <p>{@code READY} is the initial state and the only one a successful construction reaches:
-     * everything is assembled and nothing has advanced. {@code ACTIVE} is reached by the first
-     * successful global advance, and {@code FAILED} by an engine failure, which stops the whole site.
-     * Both transitions belong to a later phase.
+     * <p>{@code READY} is the initial state: everything is assembled and nothing has advanced.
+     * {@code ACTIVE} is reached by the first global advance that completes on every room, and kept by
+     * the following ones. {@code FAILED} is reached by a failing attempt and is terminal here: it stops
+     * the whole site and rejects any further advance, because recovery belongs to a later phase.
      */
     enum State {
 
@@ -66,7 +82,7 @@ final class DatacenterSiteCoordinator {
         /** At least one global advance has completed. */
         ACTIVE,
 
-        /** An advance failed; the site is stopped until it is recovered. */
+        /** An attempt failed; the site is stopped and rejects any further advance. */
         FAILED
     }
 
@@ -109,7 +125,51 @@ final class DatacenterSiteCoordinator {
      *         would mean the assembly stage broke its own contract
      */
     DatacenterSiteCoordinator(DatacenterSiteDefinition site, Duration timeStep, RoomSeedPolicy seedPolicy) {
-        this.sessions = new DatacenterSiteSessionFactory().create(site, timeStep, seedPolicy);
+        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory());
+    }
+
+    /**
+     * Assembles a site whose workload reads are reported to an observer.
+     *
+     * <p>Same construction as the three-argument form in every other respect, and with the same real
+     * sources: the observer neither supplies nor replaces them, and it is not part of the configuration
+     * of the site. It only learns, by value, which room read at which tick, which is how code inside
+     * the package can watch a traversal or make a room fail in a controlled way.
+     *
+     * <p>Observation is synchronous and not reentrant: it happens on the thread advancing the site,
+     * inside a read, and an observer must not advance anything from within it.
+     *
+     * @param site site to own, validated as a whole by the assembly stage
+     * @param timeStep simulated duration of one step, shared by every room
+     * @param seedPolicy policy that resolves the seed of each room
+     * @param workloadReadObserver observer notified on every effective workload read
+     *
+     * @throws NullPointerException if any argument is {@code null}
+     * @see #DatacenterSiteCoordinator(DatacenterSiteDefinition, Duration, RoomSeedPolicy)
+     */
+    DatacenterSiteCoordinator(
+            DatacenterSiteDefinition site,
+            Duration timeStep,
+            RoomSeedPolicy seedPolicy,
+            WorkloadReadObserver workloadReadObserver
+    ) {
+        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(workloadReadObserver));
+    }
+
+    /**
+     * Assembles the site with a given assembly stage and fixes the origin of its logical time.
+     *
+     * <p>The one place where the sessions are built, the arguments are kept and the site is checked,
+     * shared by both public forms. Nothing is published until it returns: no reference to this
+     * coordinator escapes, and the state becomes {@code READY} only after the checks pass.
+     */
+    private DatacenterSiteCoordinator(
+            DatacenterSiteDefinition site,
+            Duration timeStep,
+            RoomSeedPolicy seedPolicy,
+            DatacenterSiteSessionFactory sessionFactory
+    ) {
+        this.sessions = sessionFactory.create(site, timeStep, seedPolicy);
         this.site = site;
         this.timeStep = timeStep;
         this.seedPolicy = seedPolicy;
@@ -153,12 +213,124 @@ final class DatacenterSiteCoordinator {
     }
 
     /**
+     * Advances the whole site exactly one tick.
+     *
+     * <p>One call is one attempt, and an attempt either confirms a new global tick or fails. The site
+     * must be {@link State#READY} or {@link State#ACTIVE}: a {@code FAILED} site rejects the call
+     * before any room is touched, and that rejection is not an attempt, so it changes nothing.
+     *
+     * <p>The attempt starts from the last confirmed global tick, computes the next one with exact
+     * arithmetic, requires every room to stand exactly on that confirmed tick, and only then advances
+     * the rooms one by one in declaration order, checking each one landed where it was asked to. The
+     * global tick is confirmed last, after every room has returned normally and been verified: a
+     * complete, verified traversal is what proves the tick finished.
+     *
+     * <p>On failure the site becomes {@code FAILED}, the last confirmed global tick is left untouched
+     * and the original exception is propagated with its cause. The rooms are neither rewound nor
+     * retried, and the rooms after the failing one are not visited; see the class note on confirming
+     * time versus undoing work. A thermal alert or an {@code OFFLINE} server is a valid simulated state,
+     * not a failure: only an exception is.
+     *
+     * @return the global tick this call confirmed, equal to what {@link #lastCompletedTick()} returns
+     *         from now on
+     *
+     * @throws IllegalStateException if the site is already {@code FAILED}, if a room does not stand on
+     *         the last confirmed global tick, or if a room does not land on the requested one
+     * @throws ArithmeticException if the next index or the next elapsed time would overflow
+     * @throws RuntimeException propagated unchanged from a failing room; see the class note on failure
+     */
+    SimulationTick step() {
+        if (state == State.FAILED)
+            throw new IllegalStateException("the site failed on the global tick after "
+                    + lastCompletedTick.index() + " and cannot advance");
+        try {
+            SimulationTick target = nextTick();
+            requireRoomsAt(lastCompletedTick, "is not at the last confirmed global tick");
+            advanceRooms(target);
+            return confirm(target);
+        } catch (RuntimeException exception) {
+            state = State.FAILED;
+            throw exception;
+        }
+    }
+
+    /**
+     * Returns the tick this attempt asks every room for.
+     *
+     * <p>Computed from the last confirmed global tick alone, never from a room clock, and with exact
+     * arithmetic: the index through {@link Math#incrementExact(long)} and the elapsed time through
+     * {@link Duration#plus(Duration)}, both of which throw instead of wrapping around. The delta is the
+     * common step, unchanged. Durations are compared and accumulated as {@link Duration}; no
+     * {@code double} takes part in it.
+     *
+     * @return the requested tick
+     *
+     * @throws ArithmeticException if the index or the elapsed time would overflow, which fails the
+     *         attempt before any room is advanced
+     */
+    private SimulationTick nextTick() {
+        return new SimulationTick(
+                Math.incrementExact(lastCompletedTick.index()),
+                lastCompletedTick.elapsedTime().plus(timeStep),
+                timeStep);
+    }
+
+    /**
+     * Advances every room once, in declaration order, verifying each one before moving to the next.
+     *
+     * <p>Each session is asked for exactly one step. A room counts as completed only when its
+     * {@code step()} returns normally with the requested tick <em>and</em> its own clock then reports
+     * the same tick; both are checked because the returned value and the live clock are two different
+     * observations. The first disagreement names the room, the expected value and the observed one and
+     * stops the traversal immediately, leaving the remaining rooms untouched. An exception from a room
+     * stops it just the same, even if the clocks happened to agree.
+     *
+     * @param target the tick every room is asked for
+     *
+     * @throws IllegalStateException if a room does not land on {@code target}
+     * @throws RuntimeException propagated unchanged from a failing room
+     */
+    private void advanceRooms(SimulationTick target) {
+        for (Map.Entry<RoomCode, RoomSimulationSession> entry : sessions.entrySet()) {
+            RoomCode code = entry.getKey();
+            RoomSimulationSession session = entry.getValue();
+            SimulationTick produced = session.step();
+            if (!target.equals(produced))
+                throw new IllegalStateException("room '" + code.value() + "' returned an unexpected tick:"
+                        + " expected " + target + ", found " + produced);
+            SimulationTick observed = session.currentTick();
+            if (!target.equals(observed))
+                throw new IllegalStateException("room '" + code.value() + "' did not land on the requested"
+                        + " tick: expected " + target + ", found " + observed);
+        }
+    }
+
+    /**
+     * Confirms a tick the whole site completed.
+     *
+     * <p>Reached only after every room returned normally and was verified. It publishes the new logical
+     * time of the site and moves {@code READY} to {@code ACTIVE}, or keeps {@code ACTIVE}.
+     *
+     * @param tick the verified tick
+     * @return the confirmed tick
+     */
+    private SimulationTick confirm(SimulationTick tick) {
+        lastCompletedTick = tick;
+        state = State.ACTIVE;
+        return lastCompletedTick;
+    }
+
+    /**
      * Checks what the site owes its own declaration before it is considered ready.
      *
      * <p>Room construction, physical validation and seed resolution are already guaranteed by the
      * assembly stage and are not repeated. What is checked here is the agreement between the three:
      * the assembled codes and their order against the declaration, each key against the identity of the
      * session it holds, and the temporal start of every room against the global origin.
+     *
+     * <p>The temporal part is the same check an attempt makes before advancing, so both go through
+     * {@link #requireRoomsAt(SimulationTick, String)}; only the phrase that explains the disagreement
+     * differs.
      *
      * @throws IllegalStateException if any of those invariants does not hold
      */
@@ -175,10 +347,29 @@ final class DatacenterSiteCoordinator {
             if (!code.equals(session.roomCode()))
                 throw new IllegalStateException("room '" + code.value() + "' holds the session of room '"
                         + session.roomCode().value() + "'");
-            SimulationTick tick = session.currentTick();
-            if (!lastCompletedTick.equals(tick))
-                throw new IllegalStateException("room '" + code.value() + "' does not start at the initial"
-                        + " tick: expected " + lastCompletedTick + ", found " + tick);
+        }
+        requireRoomsAt(lastCompletedTick, "does not start at the initial tick");
+    }
+
+    /**
+     * Requires every room to stand exactly on an expected tick.
+     *
+     * <p>The three components are compared at once, by {@link SimulationTick} equality: index, elapsed
+     * time and delta, as exact values and never as seconds in {@code double}. A single disagreement
+     * invalidates the whole check, so an attempt that would start from an inconsistent site never
+     * advances a room.
+     *
+     * @param expected tick every room must stand on
+     * @param disagreement phrase describing what the mismatch means, used in the failure message
+     *
+     * @throws IllegalStateException if a room stands on a different tick
+     */
+    private void requireRoomsAt(SimulationTick expected, String disagreement) {
+        for (Map.Entry<RoomCode, RoomSimulationSession> entry : sessions.entrySet()) {
+            SimulationTick tick = entry.getValue().currentTick();
+            if (!expected.equals(tick))
+                throw new IllegalStateException("room '" + entry.getKey().value() + "' " + disagreement
+                        + ": expected " + expected + ", found " + tick);
         }
     }
 
