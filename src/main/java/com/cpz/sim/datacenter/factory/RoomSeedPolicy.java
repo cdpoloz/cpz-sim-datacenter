@@ -7,8 +7,10 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Resolves the noise seed every room of a site simulates with.
@@ -91,6 +93,31 @@ final class RoomSeedPolicy {
         Objects.requireNonNull(room, "room cannot be null");
         Long declared = overridesByRoom.get(room);
         return declared != null ? declared : derive(globalSeed, room.value());
+    }
+
+    /**
+     * Requires every declared override to name a room the site actually declares.
+     *
+     * <p>Checking the keys needs the whole site, so it belongs to the step that knows every room, not to
+     * this policy's construction. This method performs that check without exposing the override map: it
+     * only reports the codes that match no room. A site of a single room is checked like any other.</p>
+     *
+     * @param declaredRooms codes of the rooms the site declares
+     *
+     * @throws NullPointerException if {@code declaredRooms} is {@code null}
+     * @throws IllegalArgumentException if an override names a room the site does not declare, listing
+     *         the unknown codes in a deterministic order
+     */
+    void requireOverridesWithin(Set<RoomCode> declaredRooms) {
+        Objects.requireNonNull(declaredRooms, "declaredRooms cannot be null");
+        List<String> unknown = overridesByRoom.keySet().stream()
+                .filter(room -> !declaredRooms.contains(room))
+                .map(RoomCode::value)
+                .sorted()
+                .toList();
+        if (unknown.isEmpty()) return;
+        throw new IllegalArgumentException(
+                "seed overrides name rooms the site does not declare: " + String.join(", ", unknown));
     }
 
     /**
