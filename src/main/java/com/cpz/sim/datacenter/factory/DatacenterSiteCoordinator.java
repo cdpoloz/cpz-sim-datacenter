@@ -9,6 +9,7 @@ import com.cpz.sim.foundation.time.SimulationTick;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * The single owner of the simulation sessions of one site.
@@ -57,10 +58,19 @@ import java.util.Map;
  * no retry and no compensation. What is protected is the <em>published</em> logical time, which stays on
  * the last tick that completed everywhere. Recovering a desynchronized site is not possible here.
  *
+ * <h2>What a failed attempt leaves behind</h2>
+ * <p>A failing attempt throws a {@link DatacenterSiteCoordinationException} whose cause is the original
+ * exception, and keeps the same immutable {@link SiteStepFailure} in {@link #lastFailure()}. The
+ * diagnosis says where the attempt was, what it had confirmed, what it was asking for, which room was
+ * involved, which rooms had completed and which had not, and the type and message of the cause. It is
+ * read by field; its message is for a person. A later call rejected because the site is
+ * {@code FAILED} is not an attempt and never replaces it, and a failure to <em>build</em> a site is not
+ * one either: construction keeps its own exceptions, as described above.
+ *
  * <h2>Limits of this phase</h2>
- * <p>The observable guarantee is the state and the confirmed tick, and nothing else. Structured
- * diagnostics and a specific exception, rebuilding, snapshots and their publication, history and replay
- * are not part of it. This class stays internal to the package.
+ * <p>The observable guarantee is the state, the confirmed tick and that diagnosis, and nothing else.
+ * Rebuilding, recovery, snapshots and their publication, history and replay are not part of it. This
+ * class stays internal to the package.
  *
  * @author CPZ
  */
@@ -98,9 +108,10 @@ final class DatacenterSiteCoordinator {
     /** The owned sessions, in declaration order and keyed by room code; never exposed. */
     private final Map<RoomCode, RoomSimulationSession> sessions;
 
-    /** Mutable because a later phase advances them; neither has a setter in MS04a. */
+    /** Mutable because an advance moves them; none of the three has a setter. */
     private SimulationTick lastCompletedTick;
     private State state;
+    private SiteStepFailure lastFailure;
 
     /**
      * Assembles a site and leaves it ready at the origin of its logical time.
@@ -225,32 +236,35 @@ final class DatacenterSiteCoordinator {
      * global tick is confirmed last, after every room has returned normally and been verified: a
      * complete, verified traversal is what proves the tick finished.
      *
-     * <p>On failure the site becomes {@code FAILED}, the last confirmed global tick is left untouched
-     * and the original exception is propagated with its cause. The rooms are neither rewound nor
-     * retried, and the rooms after the failing one are not visited; see the class note on confirming
-     * time versus undoing work. A thermal alert or an {@code OFFLINE} server is a valid simulated state,
-     * not a failure: only an exception is.
+     * <p>On failure the site becomes {@code FAILED}, the last confirmed global tick is left untouched,
+     * a {@link SiteStepFailure} describing the attempt is retained and thrown inside a
+     * {@link DatacenterSiteCoordinationException} whose direct cause is the original exception, wrapped
+     * exactly once. The rooms are neither rewound nor retried, and the rooms after the failing one are
+     * not visited; see the class note on confirming time versus undoing work. A thermal alert or an
+     * {@code OFFLINE} server is a valid simulated state, not a failure: only an exception is.
      *
      * @return the global tick this call confirmed, equal to what {@link #lastCompletedTick()} returns
      *         from now on
      *
-     * @throws IllegalStateException if the site is already {@code FAILED}, if a room does not stand on
-     *         the last confirmed global tick, or if a room does not land on the requested one
-     * @throws ArithmeticException if the next index or the next elapsed time would overflow
-     * @throws RuntimeException propagated unchanged from a failing room; see the class note on failure
+     * @throws IllegalStateException if the site is already {@code FAILED}, thrown before any room is
+     *         touched and without replacing the diagnosis of the attempt that failed
+     * @throws DatacenterSiteCoordinationException if the attempt fails, carrying the diagnosis and the
+     *         original exception as its cause
      */
     SimulationTick step() {
         if (state == State.FAILED)
             throw new IllegalStateException("the site failed on the global tick after "
                     + lastCompletedTick.index() + " and cannot advance");
+        StepAttempt attempt = new StepAttempt();
         try {
-            SimulationTick target = nextTick();
-            requireRoomsAt(lastCompletedTick, "is not at the last confirmed global tick");
-            advanceRooms(target);
+            SimulationTick target = attempt.targetComputed(nextTick());
+            requireRoomsAt(lastCompletedTick, "is not at the last confirmed global tick", attempt);
+            advanceRooms(target, attempt);
             return confirm(target);
         } catch (RuntimeException exception) {
             state = State.FAILED;
-            throw exception;
+            lastFailure = attempt.diagnose(lastCompletedTick, roomCodes(), exception);
+            throw new DatacenterSiteCoordinationException(lastFailure, exception);
         }
     }
 
@@ -285,23 +299,37 @@ final class DatacenterSiteCoordinator {
      * stops the traversal immediately, leaving the remaining rooms untouched. An exception from a room
      * stops it just the same, even if the clocks happened to agree.
      *
+     * <p>The attempt follows the traversal as it happens: which room is being advanced, what was being
+     * done to it, and how many rooms are already behind. A room joins the completed ones only after it
+     * returned normally and both checks passed, so progress is never deduced afterwards by reading the
+     * clocks again.
+     *
      * @param target the tick every room is asked for
+     * @param attempt tracking of this attempt, updated as the traversal advances
      *
      * @throws IllegalStateException if a room does not land on {@code target}
      * @throws RuntimeException propagated unchanged from a failing room
      */
-    private void advanceRooms(SimulationTick target) {
+    private void advanceRooms(SimulationTick target, StepAttempt attempt) {
+        int index = 0;
         for (Map.Entry<RoomCode, RoomSimulationSession> entry : sessions.entrySet()) {
             RoomCode code = entry.getKey();
             RoomSimulationSession session = entry.getValue();
+            attempt.enteringRoom(index, code);
             SimulationTick produced = session.step();
-            if (!target.equals(produced))
+            if (!target.equals(produced)) {
+                attempt.disagreedOn(SiteStepFailurePhase.RETURNED_TICK_CHECK, target, produced);
                 throw new IllegalStateException("room '" + code.value() + "' returned an unexpected tick:"
                         + " expected " + target + ", found " + produced);
+            }
             SimulationTick observed = session.currentTick();
-            if (!target.equals(observed))
+            if (!target.equals(observed)) {
+                attempt.disagreedOn(SiteStepFailurePhase.ROOM_CLOCK_CHECK, target, observed);
                 throw new IllegalStateException("room '" + code.value() + "' did not land on the requested"
                         + " tick: expected " + target + ", found " + observed);
+            }
+            attempt.roomCompleted();
+            index++;
         }
     }
 
@@ -318,6 +346,23 @@ final class DatacenterSiteCoordinator {
         lastCompletedTick = tick;
         state = State.ACTIVE;
         return lastCompletedTick;
+    }
+
+    /**
+     * Returns what is known about the attempt that failed, if one did.
+     *
+     * <p>Empty while the site is {@link State#READY} or {@link State#ACTIVE}, because no attempt has
+     * failed. Once one has, it holds the same immutable diagnosis the thrown
+     * {@link DatacenterSiteCoordinationException} carries, and it keeps holding it: a later call
+     * rejected because the site is {@code FAILED} is not another attempt and never replaces it.
+     *
+     * <p>Failures of <em>construction</em> never appear here. They keep their own types, messages and
+     * causes, and produce no coordinator at all.
+     *
+     * @return the diagnosis of the failed attempt, or empty when none failed
+     */
+    Optional<SiteStepFailure> lastFailure() {
+        return Optional.ofNullable(lastFailure);
     }
 
     /**
@@ -348,7 +393,7 @@ final class DatacenterSiteCoordinator {
                 throw new IllegalStateException("room '" + code.value() + "' holds the session of room '"
                         + session.roomCode().value() + "'");
         }
-        requireRoomsAt(lastCompletedTick, "does not start at the initial tick");
+        requireRoomsAt(lastCompletedTick, "does not start at the initial tick", new StepAttempt());
     }
 
     /**
@@ -359,22 +404,111 @@ final class DatacenterSiteCoordinator {
      * invalidates the whole check, so an attempt that would start from an inconsistent site never
      * advances a room.
      *
+     * <p>The first room that disagrees is recorded on the attempt before the failure is thrown, which
+     * is how a diagnosis later names it. Construction passes an attempt of its own and discards it: a
+     * site that fails to build produces no coordinator, so nothing reads it.
+     *
      * @param expected tick every room must stand on
      * @param disagreement phrase describing what the mismatch means, used in the failure message
+     * @param attempt tracking to record the disagreement on
      *
      * @throws IllegalStateException if a room stands on a different tick
      */
-    private void requireRoomsAt(SimulationTick expected, String disagreement) {
+    private void requireRoomsAt(SimulationTick expected, String disagreement, StepAttempt attempt) {
         for (Map.Entry<RoomCode, RoomSimulationSession> entry : sessions.entrySet()) {
             SimulationTick tick = entry.getValue().currentTick();
-            if (!expected.equals(tick))
-                throw new IllegalStateException("room '" + entry.getKey().value() + "' " + disagreement
-                        + ": expected " + expected + ", found " + tick);
+            if (expected.equals(tick)) continue;
+            attempt.roomNotReady(entry.getKey(), expected, tick);
+            throw new IllegalStateException("room '" + entry.getKey().value() + "' " + disagreement
+                    + ": expected " + expected + ", found " + tick);
         }
     }
 
     /** Renders room codes for a failure message, without exposing anything they key. */
     private static String codes(List<RoomCode> rooms) {
         return rooms.stream().map(RoomCode::value).toList().toString();
+    }
+
+    /**
+     * Where one attempt got to, tracked as it happens.
+     *
+     * <p>One instance belongs to one attempt and is read only if that attempt fails. It follows the
+     * <b>point of execution</b>, which is what decides the phase: nothing is inferred from the text or
+     * the type of what was thrown. A successful tick costs it four field writes per room and allocates
+     * no list, because the progress is kept as a count and turned into lists only when diagnosing.
+     *
+     * <p>It holds no session, model, clock or exception: a room code and ticks, all immutable.
+     */
+    private static final class StepAttempt {
+
+        private SiteStepFailurePhase phase = SiteStepFailurePhase.TARGET_PREPARATION;
+        private SimulationTick target;
+        private RoomCode room;
+        private SimulationTick expected;
+        private SimulationTick observed;
+        private int completed;
+
+        /** Records the computed target and moves on to checking that the rooms are ready for it. */
+        SimulationTick targetComputed(SimulationTick computed) {
+            this.target = computed;
+            this.phase = SiteStepFailurePhase.ROOM_READINESS_CHECK;
+            return computed;
+        }
+
+        /** Records the room that is not standing on the tick the attempt starts from. */
+        void roomNotReady(RoomCode code, SimulationTick required, SimulationTick found) {
+            this.room = code;
+            this.expected = required;
+            this.observed = found;
+        }
+
+        /** Records that this room is now being advanced, with {@code index} rooms already completed. */
+        void enteringRoom(int index, RoomCode code) {
+            this.phase = SiteStepFailurePhase.ROOM_EXECUTION;
+            this.completed = index;
+            this.room = code;
+        }
+
+        /** Records which of the two checks after a room's step disagreed, and with what. */
+        void disagreedOn(SiteStepFailurePhase check, SimulationTick required, SimulationTick found) {
+            this.phase = check;
+            this.expected = required;
+            this.observed = found;
+        }
+
+        /** Records that the room just verified completed; it stops being the room of this attempt. */
+        void roomCompleted() {
+            this.completed++;
+            this.room = null;
+        }
+
+        /**
+         * Turns the tracking into the immutable diagnosis of this attempt.
+         *
+         * <p>The room lists are sliced from the declared order by the count of completed rooms, never
+         * by reading the clocks again, which after a failure would describe a site that has already
+         * moved. In the two phases where no room ran, every room is pending; in the room-scoped ones
+         * the failing room belongs to neither list. The arithmetic that failed is not repeated: the
+         * target is reported only if it had been computed.
+         *
+         * @param lastCompletedTick last confirmed global tick, left untouched by the failure
+         * @param declared room codes in declaration order
+         * @param cause the original exception, of which only type and message are kept
+         * @return the diagnosis
+         */
+        SiteStepFailure diagnose(SimulationTick lastCompletedTick, List<RoomCode> declared,
+                RuntimeException cause) {
+            boolean roomScoped = phase != SiteStepFailurePhase.TARGET_PREPARATION
+                    && phase != SiteStepFailurePhase.ROOM_READINESS_CHECK;
+            List<RoomCode> completedRooms = roomScoped ? declared.subList(0, completed) : List.of();
+            List<RoomCode> pendingRooms = roomScoped
+                    ? declared.subList(completed + 1, declared.size())
+                    : declared;
+            return new SiteStepFailure(phase, lastCompletedTick,
+                    Optional.ofNullable(target), Optional.ofNullable(room),
+                    completedRooms, pendingRooms,
+                    Optional.ofNullable(expected), Optional.ofNullable(observed),
+                    cause.getClass(), Optional.ofNullable(cause.getMessage()));
+        }
     }
 }

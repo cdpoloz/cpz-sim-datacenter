@@ -23,6 +23,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -271,9 +272,11 @@ class DatacenterSiteCoordinatorAdvanceTest {
         assertAdvancesTo(coordinator, 1L, STEP);
         assertEquals(List.of("ROOM-A@1", "ROOM-B@1", "ROOM-C@1"), probe.executions());
 
-        IllegalStateException failure = assertThrows(IllegalStateException.class, coordinator::step);
-        assertSame(expected, failure, "the very exception the room threw, not a copy of it");
-        assertEquals("workload feed lost in ROOM-B", failure.getMessage());
+        DatacenterSiteCoordinationException failure =
+                assertThrows(DatacenterSiteCoordinationException.class, coordinator::step);
+        assertSame(expected, failure.getCause(), "the very exception the room threw, wrapped once");
+        assertEquals("workload feed lost in ROOM-B", failure.getCause().getMessage());
+        assertNull(failure.getCause().getCause(), "the cause is not wrapped twice");
 
         // The first room completed, the second started and failed, the third never ran the second tick.
         assertEquals(List.of("ROOM-A@1", "ROOM-B@1", "ROOM-C@1", "ROOM-A@2", "ROOM-B@2"),
@@ -311,9 +314,10 @@ class DatacenterSiteCoordinatorAdvanceTest {
                 new DatacenterSiteCoordinator(site, STEP, RoomSeedPolicy.of(1234L), probe);
         assertEquals(DatacenterSiteCoordinator.State.READY, coordinator.state());
 
-        IllegalStateException failure = assertThrows(IllegalStateException.class, coordinator::step);
-        assertSame(expected, failure, "the very exception the room threw, not a copy of it");
-        assertEquals("workload feed lost in ROOM-B", failure.getMessage());
+        DatacenterSiteCoordinationException failure =
+                assertThrows(DatacenterSiteCoordinationException.class, coordinator::step);
+        assertSame(expected, failure.getCause(), "the very exception the room threw, wrapped once");
+        assertEquals("workload feed lost in ROOM-B", failure.getCause().getMessage());
         assertEquals(1, probe.reads("ROOM-B@1"), "ROOM-B failed on its first read");
 
         assertEquals(List.of("ROOM-A@1", "ROOM-B@1"), probe.executions(), "ROOM-C was never visited");
@@ -338,7 +342,8 @@ class DatacenterSiteCoordinatorAdvanceTest {
         DatacenterSiteCoordinator broken = new DatacenterSiteCoordinator(site, STEP, policy,
                 new SiteProbe(ROOM_B, 2L, expected));
         assertAdvancesTo(broken, 1L, STEP);
-        assertSame(expected, assertThrows(IllegalStateException.class, broken::step));
+        assertSame(expected,
+                assertThrows(DatacenterSiteCoordinationException.class, broken::step).getCause());
         assertEquals(DatacenterSiteCoordinator.State.FAILED, broken.state());
 
         // The healthy one was built from the same arguments and is unaffected.
