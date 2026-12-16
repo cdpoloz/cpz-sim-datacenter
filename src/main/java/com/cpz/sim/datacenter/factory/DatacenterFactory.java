@@ -101,6 +101,26 @@ public final class DatacenterFactory {
     public Datacenter create(DatacenterDefinition definition) {
         if (definition == null) throw new IllegalArgumentException("definition cannot be null");
         validator.validate(definition);
+        return createValidated(definition);
+    }
+
+    /**
+     * Builds the physical model of a definition that has already been validated.
+     *
+     * <p><b>Precondition:</b> {@code definition} is not {@code null} and has already passed
+     * {@link DatacenterConfigValidator}, either through {@link #create(DatacenterDefinition)} or, for one
+     * room of a site, through {@code DatacenterSiteConfigValidator}. This method performs no validation
+     * of its own, so it must never be reached from a public path that skips it.</p>
+     *
+     * <p>Every call creates new racks and servers, so two calls on the same definition return models that
+     * share no mutable state.</p>
+     *
+     * @param definition validated definition to build
+     * @return a new runtime model
+     *
+     * @throws DatacenterBuildException if the model cannot be built from the definition
+     */
+    Datacenter createValidated(DatacenterDefinition definition) {
         try {
             Map<String, ServerConfig> serverConfigsByModelCode = createServerConfigMap(definition.serverModels());
             List<Rack> racks = createRacks(definition.layout().racks());
