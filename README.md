@@ -413,6 +413,45 @@ and not a replacement for configured health hysteresis thresholds.
 
 ---
 
+## Multi-Room Site Example
+
+`data/config/datacenter-multiroom.json` is the distributed multi-room reference. It declares a site of
+two rooms and is loaded through `JsonDatacenterConfigLoader.loadSite(Path)`, the entry point of
+`DatacenterSiteConfigLoader`:
+
+```java
+DatacenterSiteDefinition site = new JsonDatacenterConfigLoader()
+        .loadSite(Path.of("data/config/datacenter-multiroom.json"));
+
+new DatacenterSiteConfigValidator().validate(site);   // explicit, separate step
+
+RoomScopedDatacenterDefinition second = site.findRoom(new RoomCode("ROOM-02")).orElseThrow();
+```
+
+| Room | Racks | Slot capacity | Installed servers | Hot aisles |
+| --- | ---: | ---: | ---: | ---: |
+| `ROOM-01` | 96 | 1152 | 843 | 5 |
+| `ROOM-02` | 24 | 192 | 192 | 3 |
+| **Site** | **120** | **1344** | **1035** | **8** |
+
+Slot capacity is not occupancy: 309 declared slots stay empty, all of them in `ROOM-01`. The two rooms
+repeat columns, rack codes, slots, models and cooling identifiers, which is valid because those are local
+to a room; only `layout.room.code` must be unique across the site.
+
+A root `rooms` property and the traditional single-room root are mutually exclusive, so `load(Path)`
+rejects this file and points at `loadSite(Path)`. Loading reports structure and identity problems with
+`DatacenterConfigException`; the physical configuration of every room is checked only when
+`DatacenterSiteConfigValidator.validate(site)` is called, which accumulates the diagnostics of all rooms
+prefixed by `rooms[i] (room code '...')`.
+
+The backend currently loads and validates a site. Coordinated execution of several rooms and multi-room
+visualization are not implemented, and this file is not an input for the companion UI Launcher.
+
+See [Multi-room sites](docs/configuration.md#multi-room-sites) for the complete format, the identity
+rules and a runnable fragment.
+
+---
+
 ## Simulation Pipeline and Snapshots
 
 An interactive consumer should not assemble the tick by hand.
@@ -627,6 +666,7 @@ argument; by default it uses `data/config/demo-datacenter-medium.json`.
 
 - [Architecture](docs/architecture.md)
 - [JSON Configuration](docs/configuration.md)
+- [Multi-room sites](docs/configuration.md#multi-room-sites)
 - [Customer Dataset Import and Replay](docs/customer-datasets.md)
 - [Workloads](docs/workloads.md)
 - [Energy Snapshot](docs/energy-snapshot.md)

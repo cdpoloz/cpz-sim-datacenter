@@ -60,6 +60,9 @@ Main fields:
 - `temperatureInputGranularity`: optional temperature input granularity for
   `TEMPERATURE_DRIVEN`. Defaults to `RACK`.
 
+This is the single-room format. A file that declares a root `rooms` property instead describes a site of
+several rooms; see [Multi-room sites](#multi-room-sites).
+
 ## Room-air state preparation
 
 The optional top-level `roomAirTemperature` block prepares parameters and an
@@ -400,6 +403,146 @@ Rules:
 - If `layout.room` is absent, `DatacenterDefinition.layout().room()` is `null`.
 - If `layout.room` is present, it cannot be `null`.
 - `layout.room.code` and `layout.room.name` are required when the block is present.
+
+## Multi-room sites
+
+A configuration file declares **either** one room **or** a site of several rooms. The two formats are
+mutually exclusive and are told apart by the presence of the root `rooms` property.
+
+| Root declares | `load(Path)` | `loadSite(Path)` |
+| --- | --- | --- |
+| `layout`, `serverModels`, `servers` (traditional) | returns that single `DatacenterDefinition` | adapts it into a site of one room |
+| `name` and `rooms` (site) | rejected, pointing at `loadSite` | reads every room strictly |
+| both, or the reserved `additionalRooms` | rejected | rejected |
+
+`load(Path)` rejecting a site file is deliberate: a single-room consumer must never run part of a
+scenario in silence.
+
+### Structure of a site file
+
+The root of a site admits **only** `name` and `rooms`. Each element of `rooms` is a complete traditional
+definition, with its own `name`, `layout`, `serverModels`, `servers` and the optional blocks. A room may
+not nest another site, and unknown root properties of a room are rejected.
+
+```json
+{
+  "name": "CPZ Multi-Room Datacenter",
+  "rooms": [
+    {
+      "name": "Complete 8x12 UI Test Datacenter",
+      "layout": { "room": { "code": "ROOM-01", "name": "Main Room" }, "racks": [] },
+      "serverModels": [],
+      "servers": []
+    },
+    {
+      "name": "Small 4x6x8 Runtime Test",
+      "layout": { "room": { "code": "ROOM-02", "name": "Small 4x6x8 Runtime Test" }, "racks": [] },
+      "serverModels": [],
+      "servers": []
+    }
+  ]
+}
+```
+
+### Room identity
+
+The only identity of a room is `rooms[i].layout.room.code`:
+
+- it is **required** in the site format, and must be an explicit non-blank string. It is never coerced
+  from a number or a boolean, never trimmed and never normalized, so `ROOM-01` and `room-01` are two
+  different rooms;
+- it must be **unique** inside the site. A repeated code is rejected naming the code and the position,
+  as in `rooms[1] repeats room code: ROOM-01`;
+- it is never derived from the room name, from the position in the list or from a file name.
+
+The `ROOM-01` fallback belongs to the traditional adapter alone:
+`DatacenterSiteDefinition.fromSingleRoom(...)` applies it when a traditional definition declares no
+`layout.room`, or declares one whose `code` is `null`. The site format never applies it.
+
+Declaration order is preserved and is the order in which rooms are visited and reported. It carries no
+identity: a room is found by its code, through `findRoom(RoomCode)`, never by its position.
+
+### Local identifiers are scoped to their room
+
+Columns, rack codes, slots, server models, hot aisles, cooling zones and cooling unit codes are local to
+one room, so two rooms may repeat all of them. A reference of one room is never resolved against another:
+a server of `ROOM-02` cannot use a rack or a model that only `ROOM-01` declares. Even the uniqueness of
+cooling unit codes stays scoped to a single room.
+
+To tell two installed positions apart across rooms, combine the local identity with the room through
+`RoomRackLocation` and `RoomServerLocation`: `C01-R01-S01` may exist in both rooms, so the local
+`ServerLocation` values are equal while the room-scoped ones are not.
+
+### Loading errors and validation errors
+
+The two steps are separate, and so are their exceptions:
+
+| Step | Entry point | Exception |
+| --- | --- | --- |
+| Reading, structure, format detection, room identity | `loadSite(Path)` | `DatacenterConfigException` |
+| Physical configuration of every room | `DatacenterSiteConfigValidator.validate(site)` | `DatacenterConfigValidationException` |
+
+Loading stops at the first structural problem and names the file, the zero-based `rooms[i]` index and the
+room code when it is legible. **Validation is invoked explicitly**: `loadSite(Path)` returns a site
+without checking its physics. The site validator applies the same rules as `DatacenterConfigValidator`
+to each room, visits the rooms once in declaration order and **accumulates** every diagnostic, so one
+failing room does not hide the others. Each entry is prefixed with its room:
+
+```text
+rooms[0] (room code 'ROOM-Z'): Rack at index 0 must have a non-blank code
+rooms[0] (room code 'ROOM-Z'): Hot aisle at index 0 references unknown layout column: C01
+rooms[2] (room code 'ROOM-B'): Server at index 0 references unknown slot S99 in rack R01, column C01
+```
+
+### Reference scenario
+
+`data/config/datacenter-multiroom.json` is the distributed example. Its two rooms are copies of the
+reference layouts of the companion UI, kept value for value; only the room code of the second one was
+changed, from `ROOM-01` to `ROOM-02`, because both sources declare the same code and a site requires
+unique ones.
+
+| Room | Columns | Rows | Racks | Slots per rack | Slot capacity | Installed servers | Hot aisles | Cooling zones | SUPPLY | EXHAUST | Rack cooling units |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ROOM-01` | 8 | 12 | 96 | 12 | 1152 | 843 | 5 | 39 | 4 | 5 | 5 |
+| `ROOM-02` | 4 | 6 | 24 | 8 | 192 | 192 | 3 | 12 | 2 | 3 | 4 |
+| **Site** | — | — | **120** | — | **1344** | **1035** | **8** | **51** | **6** | **8** | **9** |
+
+Slot capacity is not occupancy: the site declares 1344 slots and installs 1035 servers, so 309 declared
+slots stay empty, all of them in `ROOM-01`. Both rooms are `UTILIZATION_DRIVEN`.
+
+Loading, validating and querying it, as a partial fragment that assumes the backend repository root as
+the working directory:
+
+```java
+import com.cpz.sim.datacenter.config.definition.DatacenterSiteDefinition;
+import com.cpz.sim.datacenter.config.definition.RoomScopedDatacenterDefinition;
+import com.cpz.sim.datacenter.config.json.JsonDatacenterConfigLoader;
+import com.cpz.sim.datacenter.config.validation.DatacenterSiteConfigValidator;
+import com.cpz.sim.datacenter.model.RoomCode;
+
+import java.nio.file.Path;
+
+DatacenterSiteDefinition site = new JsonDatacenterConfigLoader()
+        .loadSite(Path.of("data/config/datacenter-multiroom.json"));
+
+// Physical validation is a separate, explicit step.
+new DatacenterSiteConfigValidator().validate(site);
+
+System.out.println(site.name());        // CPZ Multi-Room Datacenter
+System.out.println(site.roomCount());   // 2
+
+RoomScopedDatacenterDefinition second = site.findRoom(new RoomCode("ROOM-02")).orElseThrow();
+System.out.println(second.definition().name());                  // Small 4x6x8 Runtime Test
+System.out.println(second.definition().layout().racks().size()); // 24
+System.out.println(second.definition().servers().size());        // 192
+```
+
+### Current scope
+
+The backend loads and validates a site. **Coordinated execution of several rooms and multi-room
+visualization are not implemented yet**: there is no site-level engine, tick or snapshot, and the
+companion UI still reads one room through `load(Path)`. This example is a backend configuration
+reference; it is not an input for the UI Launcher.
 
 ## layout.hotAisles
 

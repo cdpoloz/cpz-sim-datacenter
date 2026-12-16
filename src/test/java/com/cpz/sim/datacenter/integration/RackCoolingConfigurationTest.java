@@ -5,6 +5,7 @@ import com.cpz.sim.datacenter.config.definition.*;
 import com.cpz.sim.datacenter.config.json.JsonDatacenterConfigLoader;
 import com.cpz.sim.datacenter.config.validation.DatacenterConfigValidationException;
 import com.cpz.sim.datacenter.config.validation.DatacenterConfigValidator;
+import com.cpz.sim.datacenter.config.validation.DatacenterSiteConfigValidator;
 import com.cpz.sim.datacenter.cooling.HeatRejectionDestination;
 import com.cpz.sim.datacenter.factory.DatacenterFactory;
 import com.cpz.sim.datacenter.factory.CoupledRoomTemperatureSystemFactory;
@@ -293,6 +294,10 @@ class RackCoolingConfigurationTest {
     void existingRepositoryConfigurationsStillValidate() throws Exception {
         try (var paths = Files.list(Path.of("data/config"))) {
             for (Path path : paths.filter(p -> p.toString().endsWith(".json")).toList()) {
+                if (declaresSite(path)) {
+                    validateDistributedSite(path);
+                    continue;
+                }
                 var definition = new JsonDatacenterConfigLoader().load(path);
                 if (path.getFileName().toString().equals("rack-cooling-comparison.json"))
                     assertNotNull(definition.rackCooling(), path.toString());
@@ -300,5 +305,26 @@ class RackCoolingConfigurationTest {
                 assertDoesNotThrow(() -> new DatacenterConfigValidator().validate(definition), path.toString());
             }
         }
+    }
+
+    /** The configuration directory holds both formats; the root {@code rooms} property tells them apart. */
+    private static boolean declaresSite(Path path) throws Exception {
+        try (var input = Files.newInputStream(path)) {
+            return JsonMapper.builder().build().readTree(input).has("rooms");
+        }
+    }
+
+    /** A distributed site must be rejected by the single-room entry point and validated room by room. */
+    private static void validateDistributedSite(Path path) {
+        var loadFailure = assertThrows(DatacenterConfigException.class,
+                () -> new JsonDatacenterConfigLoader().load(path), path.toString());
+        assertTrue(loadFailure.getMessage().contains("loadSite"), path + ": " + loadFailure.getMessage());
+
+        var site = new JsonDatacenterConfigLoader().loadSite(path);
+        assertFalse(site.rooms().isEmpty(), path.toString());
+        assertDoesNotThrow(() -> new DatacenterSiteConfigValidator().validate(site), path.toString());
+        for (var room : site.rooms())
+            assertDoesNotThrow(() -> new DatacenterConfigValidator().validate(room.definition()),
+                    path + " / " + room.roomCode().value());
     }
 }
