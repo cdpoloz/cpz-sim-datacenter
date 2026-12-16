@@ -418,6 +418,24 @@ public final class DatacenterConfigValidator {
     }
 
     public void validate(DatacenterDefinition definition) {
+        List<String> errors = diagnostics(definition);
+        if (!errors.isEmpty()) throw new DatacenterConfigValidationException(String.join(System.lineSeparator(), errors));
+    }
+
+    /**
+     * Collects every diagnostic of one definition, in rule order, before they are formatted.
+     *
+     * <p>This is the single implementation of the physical rules. {@link #validate(DatacenterDefinition)}
+     * joins the result into one message, and {@link DatacenterSiteConfigValidator} prefixes each entry
+     * with the room it belongs to and accumulates the rooms of a site. The returned list is a fresh
+     * instance the caller owns, so no state is shared between calls.</p>
+     *
+     * @param definition definition to inspect
+     * @return the diagnostics of {@code definition}, empty when it is valid
+     *
+     * @throws DatacenterConfigValidationException if {@code definition} is {@code null}
+     */
+    List<String> diagnostics(DatacenterDefinition definition) {
         List<String> errors = new ArrayList<>();
         if (definition == null) throw new DatacenterConfigValidationException("Datacenter definition cannot be null");
         validateDatacenterFields(definition, errors);
@@ -437,7 +455,7 @@ public final class DatacenterConfigValidator {
         validateCoolingUnitCodesGloballyUnique(definition.cooling(), errors);
         validateCoolingZones(definition.cooling(), layout, errors);
         validateCoolingZoneMembership(definition.cooling(), definition.servers(), layout, errors);
-        if (!errors.isEmpty()) throw new DatacenterConfigValidationException(String.join(System.lineSeparator(), errors));
+        return errors;
     }
 
     private static void validateRackCooling(DatacenterDefinition definition, LayoutIndex layout, List<String> errors) {
