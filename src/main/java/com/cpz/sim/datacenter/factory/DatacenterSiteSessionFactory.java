@@ -25,8 +25,10 @@ import java.util.Objects;
  * <ol>
  *   <li>the arguments are checked;</li>
  *   <li>the whole site is built <b>once</b> through {@link DatacenterSiteFactory}, which validates it
- *       and reports the accumulated diagnostics of every failing room; nothing is validated twice and no
- *       model is rebuilt;</li>
+ *       and reports the accumulated diagnostics of every failing room. This factory delegates that
+ *       site-wide validation and construction a single time and reuses the resulting models, so no model
+ *       is ever rebuilt here. The input-source factories it calls afterwards may validate an individual
+ *       definition again on their own, which this factory neither suppresses nor relies on;</li>
  *   <li>the declared seed overrides are checked against the rooms the site actually declares, before any
  *       source or session exists;</li>
  *   <li>the rooms are visited in declaration order, each one paired with its own model by
