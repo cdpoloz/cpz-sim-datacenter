@@ -2,13 +2,9 @@ package com.cpz.sim.datacenter.history;
 
 import com.cpz.sim.datacenter.snapshot.CoolingSnapshot;
 import com.cpz.sim.datacenter.snapshot.CoupledRoomThermalSnapshot;
-import com.cpz.sim.datacenter.snapshot.DatacenterOperationalSnapshot;
 import com.cpz.sim.datacenter.snapshot.DatacenterOperationalSnapshotProvider;
-import com.cpz.sim.datacenter.snapshot.EnergyConsumptionSnapshot;
 import com.cpz.sim.datacenter.snapshot.EnergyConsumptionSnapshotProvider;
-import com.cpz.sim.datacenter.snapshot.HealthSnapshot;
 import com.cpz.sim.datacenter.snapshot.HealthSnapshotProvider;
-import com.cpz.sim.datacenter.snapshot.TemperatureSnapshot;
 import com.cpz.sim.datacenter.snapshot.TemperatureSnapshotProvider;
 import com.cpz.sim.foundation.time.SimulationTick;
 
@@ -22,18 +18,19 @@ import java.util.function.Supplier;
  * <p>Call {@link #record(SimulationTick)} after all simulation systems for the
  * tick have run. The recorder does not advance the simulation engine.</p>
  *
+ * <p>Building the step snapshot belongs to
+ * {@link DatacenterSimulationStepSnapshotProvider}, which this recorder owns and which knows
+ * nothing about histories. What remains here is the writing: feeding the hot-aisle history and
+ * appending the captured step to the destination history, in that order and only once the capture
+ * is complete.</p>
+ *
  * @author CPZ
  */
 public final class DatacenterSimulationHistoryRecorder {
 
-    private final EnergyConsumptionSnapshotProvider energySnapshotProvider;
-    private final TemperatureSnapshotProvider temperatureSnapshotProvider;
-    private final HealthSnapshotProvider healthSnapshotProvider;
-    private final DatacenterOperationalSnapshotProvider operationalSnapshotProvider;
-    private final Supplier<Optional<CoolingSnapshot>> coolingSnapshotSupplier;
+    private final DatacenterSimulationStepSnapshotProvider stepSnapshotProvider;
     private final DatacenterSimulationHistory history;
     private final Optional<HotAisleTemperatureHistoryRecorder> hotAisleTemperatureHistoryRecorder;
-    private final Supplier<Optional<CoupledRoomThermalSnapshot>> coupledThermalSnapshotSupplier;
 
     /**
      * Creates a history recorder without cooling snapshots.
@@ -199,13 +196,9 @@ public final class DatacenterSimulationHistoryRecorder {
             Optional<HotAisleTemperatureHistoryRecorder> hotAisleTemperatureHistoryRecorder,
             Supplier<Optional<CoupledRoomThermalSnapshot>> coupledThermalSnapshotSupplier
     ) {
-        this.coupledThermalSnapshotSupplier = Objects.requireNonNull(coupledThermalSnapshotSupplier,
-                "coupledThermalSnapshotSupplier must not be null");
-        this.energySnapshotProvider = Objects.requireNonNull(energySnapshotProvider, "energySnapshotProvider must not be null");
-        this.temperatureSnapshotProvider = Objects.requireNonNull(temperatureSnapshotProvider, "temperatureSnapshotProvider must not be null");
-        this.healthSnapshotProvider = Objects.requireNonNull(healthSnapshotProvider, "healthSnapshotProvider must not be null");
-        this.operationalSnapshotProvider = Objects.requireNonNull(operationalSnapshotProvider, "operationalSnapshotProvider must not be null");
-        this.coolingSnapshotSupplier = Objects.requireNonNull(coolingSnapshotSupplier, "coolingSnapshotSupplier must not be null");
+        this.stepSnapshotProvider = new DatacenterSimulationStepSnapshotProvider(energySnapshotProvider,
+                temperatureSnapshotProvider, healthSnapshotProvider, operationalSnapshotProvider,
+                coolingSnapshotSupplier, coupledThermalSnapshotSupplier);
         this.history = Objects.requireNonNull(history, "history must not be null");
         this.hotAisleTemperatureHistoryRecorder = Objects.requireNonNull(hotAisleTemperatureHistoryRecorder, "hotAisleTemperatureHistoryRecorder must not be null");
     }
@@ -213,33 +206,18 @@ public final class DatacenterSimulationHistoryRecorder {
     /**
      * Captures and records a completed simulation tick.
      *
+     * <p>Nothing is written until the capture is complete, so a capture that fails leaves both
+     * histories exactly as they were. Once it succeeds the hot-aisle history is fed first and the
+     * step history second; a failing write is propagated and whatever was already written stays
+     * written, as this recorder performs no rollback.</p>
+     *
      * @param tick completed simulation tick
      * @return recorded step snapshot
      */
     public DatacenterSimulationStepSnapshot record(SimulationTick tick) {
-        Objects.requireNonNull(tick, "tick must not be null");
-        EnergyConsumptionSnapshot energySnapshot = energySnapshotProvider.snapshot(tick);
-        TemperatureSnapshot temperatureSnapshot = temperatureSnapshotProvider.snapshot(tick);
-        HealthSnapshot healthSnapshot = healthSnapshotProvider.snapshot(tick);
-        Optional<CoolingSnapshot> coolingSnapshot =
-                Objects.requireNonNull(coolingSnapshotSupplier.get(), "coolingSnapshotSupplier must not return null");
-        Optional<CoupledRoomThermalSnapshot> thermal = Objects.requireNonNull(coupledThermalSnapshotSupplier.get(),
-                "coupledThermalSnapshotSupplier must not return null");
-        DatacenterOperationalSnapshot operationalSnapshot = operationalSnapshotProvider.snapshot(
-                energySnapshot, temperatureSnapshot, healthSnapshot, coolingSnapshot,
-                thermal.map(CoupledRoomThermalSnapshot::roomAir),
-                thermal.flatMap(CoupledRoomThermalSnapshot::rackCoolingSnapshot),
-                thermal.flatMap(CoupledRoomThermalSnapshot::facilityEnergySnapshot));
-        DatacenterSimulationStepSnapshot stepSnapshot =
-                new DatacenterSimulationStepSnapshot(
-                        energySnapshot,
-                        temperatureSnapshot,
-                        healthSnapshot,
-                        coolingSnapshot,
-                        operationalSnapshot,
-                        thermal
-                );
-        hotAisleTemperatureHistoryRecorder.ifPresent(recorder -> recorder.record(operationalSnapshot));
+        DatacenterSimulationStepSnapshotProvider.Capture capture = stepSnapshotProvider.capture(tick);
+        DatacenterSimulationStepSnapshot stepSnapshot = capture.stepSnapshot();
+        hotAisleTemperatureHistoryRecorder.ifPresent(recorder -> recorder.record(capture.operationalSnapshot()));
         history.record(stepSnapshot);
         return stepSnapshot;
     }
