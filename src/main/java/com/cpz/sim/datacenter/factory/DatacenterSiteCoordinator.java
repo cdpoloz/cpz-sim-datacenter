@@ -20,12 +20,13 @@ import java.util.Optional;
  * each instance assembles its own, so two coordinators built from the same arguments own two disjoint
  * sets of models, engines, compositions and input sources.
  *
- * <h2>Construction and advance</h2>
+ * <h2>Construction, advance and restart</h2>
  * <p>Construction ends with the site ready at the origin of its logical time and with every room
  * standing still: nothing is advanced, no sample is read, no capture is taken and no history recorded.
  * From there, {@link #step()} advances the whole site exactly one tick, and it is the only way the site
- * moves. The arguments are kept as received, so a later phase can rebuild every session from the
- * original definition, the step and the policy, without reading a file again.
+ * moves. {@link #restart()} takes it back to that origin by <b>rebuilding</b> every session from the
+ * original definition, the step and the policy, which are kept as received: no file is read again, no
+ * seed changes, and the previous sessions are dropped rather than reset.
  *
  * <p><b>Sequential and single-threaded.</b> One {@code step()} visits the rooms one after another, in
  * declaration order, on the calling thread. There is no parallelism, no speculative execution and no
@@ -47,16 +48,31 @@ import java.util.Optional;
  * <h2>States</h2>
  * <p>{@link State} declares the three states of the site. A successful construction reaches
  * {@link State#READY}; the first successful advance reaches {@link State#ACTIVE} and later ones keep it;
- * a failing attempt reaches {@link State#FAILED} and stops the site. A failed <em>construction</em>
- * produces no coordinator at all: it throws, exactly as the assembly stage does, and never a
- * {@code FAILED} instance.
+ * a failing attempt reaches {@link State#FAILED}, which stops the site but is <b>not terminal</b>: a
+ * successful {@link #restart()} brings it back to {@code READY} from there, and from any other state.
+ *
+ * <h2>Three kinds of failure</h2>
+ * <ul>
+ *   <li><b>Building a site</b> throws the exception of the assembly stage, with its own type, message
+ *       and cause, and produces <em>no coordinator at all</em>: never a {@code FAILED} instance;</li>
+ *   <li><b>Advancing</b> throws a {@link DatacenterSiteCoordinationException} carrying a
+ *       {@link SiteStepFailure} and the original exception as its cause, and leaves the site
+ *       {@code FAILED} with the last confirmed tick untouched;</li>
+ *   <li><b>Restarting</b> propagates the original exception <em>unwrapped</em>, leaves the site
+ *       {@code FAILED} with its previous sessions, tick and advance diagnosis untouched, and records a
+ *       {@link SiteRestartFailure} of its own.</li>
+ * </ul>
+ * <p>A call rejected because the site is {@code FAILED}, or a restart asked for from inside an advance,
+ * is none of the three: it is not an attempt, it touches nothing and it replaces no diagnosis.
  *
  * <h2>Confirming time is not undoing work</h2>
  * <p>Confirming the global tick and restoring internal state are different things, and this class only
  * does the first. When an attempt fails, the rooms that already advanced keep their mutated models and
  * their moved clocks, and the failing room keeps whatever its systems left behind: there is no rollback,
  * no retry and no compensation. What is protected is the <em>published</em> logical time, which stays on
- * the last tick that completed everywhere. Recovering a desynchronized site is not possible here.
+ * the last tick that completed everywhere. A desynchronized site is not repaired room by room either:
+ * {@link #restart()} replaces every session at once, which is a new run from the origin, not a recovery
+ * of the one that failed.
  *
  * <h2>What a failed attempt leaves behind</h2>
  * <p>A failing attempt throws a {@link DatacenterSiteCoordinationException} whose cause is the original
@@ -64,13 +80,13 @@ import java.util.Optional;
  * diagnosis says where the attempt was, what it had confirmed, what it was asking for, which room was
  * involved, which rooms had completed and which had not, and the type and message of the cause. It is
  * read by field; its message is for a person. A later call rejected because the site is
- * {@code FAILED} is not an attempt and never replaces it, and a failure to <em>build</em> a site is not
- * one either: construction keeps its own exceptions, as described above.
+ * {@code FAILED} is not an attempt and never replaces it, and a failed restart records its own
+ * {@link SiteRestartFailure} instead, so the two diagnoses never overwrite each other.
  *
  * <h2>Limits of this phase</h2>
- * <p>The observable guarantee is the state, the confirmed tick and that diagnosis, and nothing else.
- * Rebuilding, recovery, snapshots and their publication, history and replay are not part of it. This
- * class stays internal to the package.
+ * <p>The observable guarantee is the state, the confirmed tick and the two diagnoses, and nothing else.
+ * Recovering one room on its own, snapshots and their publication, history and replay are not part of
+ * it. This class stays internal to the package.
  *
  * @author CPZ
  */
@@ -79,10 +95,11 @@ final class DatacenterSiteCoordinator {
     /**
      * Lifecycle of a site.
      *
-     * <p>{@code READY} is the initial state: everything is assembled and nothing has advanced.
-     * {@code ACTIVE} is reached by the first global advance that completes on every room, and kept by
-     * the following ones. {@code FAILED} is reached by a failing attempt and is terminal here: it stops
-     * the whole site and rejects any further advance, because recovery belongs to a later phase.
+     * <p>{@code READY} is the initial state, and the state a successful {@link #restart()} leaves:
+     * everything is assembled and nothing has advanced. {@code ACTIVE} is reached by the first global
+     * advance that completes on every room, and kept by the following ones. {@code FAILED} is reached
+     * by a failing advance or by a failing restart; it stops the whole site and rejects any further
+     * advance, but a successful restart leaves it.
      */
     enum State {
 
@@ -92,26 +109,54 @@ final class DatacenterSiteCoordinator {
         /** At least one global advance has completed. */
         ACTIVE,
 
-        /** An attempt failed; the site is stopped and rejects any further advance. */
+        /** An advance or a restart failed; the site is stopped until a restart rebuilds it. */
         FAILED
     }
 
     /**
-     * The three arguments the site was built from, kept verbatim so a later phase can rebuild every
-     * session from them alone, without reading any file again. {@code timeStep} and {@code seedPolicy}
-     * are not read yet: rebuilding is not part of MS04a.
+     * The three arguments the site was built from, kept verbatim so {@link #restart()} can rebuild
+     * every session from them alone, without reading any file again. They are the whole basis of a
+     * rebuild: no seed, override, configuration or duration ever changes.
      */
     private final DatacenterSiteDefinition site;
     private final Duration timeStep;
     private final RoomSeedPolicy seedPolicy;
 
-    /** The owned sessions, in declaration order and keyed by room code; never exposed. */
-    private final Map<RoomCode, RoomSimulationSession> sessions;
+    /**
+     * The assembly stage, kept configured as the constructor left it, so a rebuild produces sessions
+     * of exactly the same shape, observed or not. It holds no model and no session of its own, so
+     * keeping it retains nothing from the run it built.
+     */
+    private final DatacenterSiteSessionFactory sessionFactory;
 
-    /** Mutable because an advance moves them; none of the three has a setter. */
+    /**
+     * The owned sessions, in declaration order and keyed by room code; never exposed. Replaced as a
+     * whole by a successful restart, and never mutated entry by entry.
+     */
+    private Map<RoomCode, RoomSimulationSession> sessions;
+
+    /** Mutable because an advance moves them and a restart resets them; none of them has a setter. */
     private SimulationTick lastCompletedTick;
     private State state;
     private SiteStepFailure lastFailure;
+    private SiteRestartFailure lastRestartFailure;
+
+    /**
+     * Set while {@link #step()} is running, so that a reentrant {@link #step()} or {@link #restart()}
+     * can be rejected.
+     *
+     * <p>An observer is called inside a read, in the middle of a traversal: some rooms have already
+     * completed the tick, the one being read has had its clock advanced by foundation, and the rest
+     * have not started. Nothing may be started from there. A nested advance would see that half-moved
+     * site as desynchronized, blame a room that is doing exactly what it was asked to, and on its way
+     * out would clear this very flag and leave the outer advance unprotected; a nested rebuild would
+     * replace the sessions the traversal is walking.
+     *
+     * <p>It is not a state of the site, nothing outside this class can see it, and it is not a lock: a
+     * coordinator is used from a single thread. Only the outermost advance clears it, in its
+     * {@code finally}, because a rejected call never sets it.
+     */
+    private boolean advancing;
 
     /**
      * Assembles a site and leaves it ready at the origin of its logical time.
@@ -180,12 +225,15 @@ final class DatacenterSiteCoordinator {
             RoomSeedPolicy seedPolicy,
             DatacenterSiteSessionFactory sessionFactory
     ) {
-        this.sessions = sessionFactory.create(site, timeStep, seedPolicy);
+        Map<RoomCode, RoomSimulationSession> assembled = sessionFactory.create(site, timeStep, seedPolicy);
+        SimulationTick origin = new SimulationTick(0L, Duration.ZERO, timeStep);
+        requireConsistentAssembly(site, assembled, origin);
+        this.sessions = assembled;
         this.site = site;
         this.timeStep = timeStep;
         this.seedPolicy = seedPolicy;
-        this.lastCompletedTick = new SimulationTick(0L, Duration.ZERO, timeStep);
-        requireConsistentAssembly();
+        this.sessionFactory = sessionFactory;
+        this.lastCompletedTick = origin;
         this.state = State.READY;
     }
 
@@ -220,7 +268,12 @@ final class DatacenterSiteCoordinator {
      * @return an immutable list of room codes in declaration order
      */
     List<RoomCode> roomCodes() {
-        return List.copyOf(sessions.keySet());
+        return roomCodesOf(sessions);
+    }
+
+    /** Returns the codes of a set of sessions, in its own order, as an immutable list. */
+    private static List<RoomCode> roomCodesOf(Map<RoomCode, RoomSimulationSession> rooms) {
+        return List.copyOf(rooms.keySet());
     }
 
     /**
@@ -229,6 +282,14 @@ final class DatacenterSiteCoordinator {
      * <p>One call is one attempt, and an attempt either confirms a new global tick or fails. The site
      * must be {@link State#READY} or {@link State#ACTIVE}: a {@code FAILED} site rejects the call
      * before any room is touched, and that rejection is not an attempt, so it changes nothing.
+     *
+     * <p><b>Not reentrant.</b> It cannot be called from inside another advance, which is where an
+     * observer runs. Such a call is rejected before an attempt exists: it looks at no room, advances
+     * nothing, diagnoses nothing, and leaves the state, the confirmed tick and the protection of the
+     * advance already in progress untouched, so only that outer advance ever releases it. If the
+     * observer lets the rejection escape, the outer attempt treats it as any other failure of that
+     * read; if it swallows it and returns normally, the outer attempt carries on and can still confirm
+     * its tick.
      *
      * <p>The attempt starts from the last confirmed global tick, computes the next one with exact
      * arithmetic, requires every room to stand exactly on that confirmed tick, and only then advances
@@ -246,26 +307,134 @@ final class DatacenterSiteCoordinator {
      * @return the global tick this call confirmed, equal to what {@link #lastCompletedTick()} returns
      *         from now on
      *
-     * @throws IllegalStateException if the site is already {@code FAILED}, thrown before any room is
-     *         touched and without replacing the diagnosis of the attempt that failed
+     * @throws IllegalStateException if the site is already advancing, or if it is {@code FAILED};
+     *         thrown before any room is touched and without replacing the diagnosis of a failed attempt
      * @throws DatacenterSiteCoordinationException if the attempt fails, carrying the diagnosis and the
      *         original exception as its cause
      */
     SimulationTick step() {
+        if (advancing)
+            throw new IllegalStateException("the site is already advancing and cannot be advanced again"
+                    + " from inside that advance");
         if (state == State.FAILED)
-            throw new IllegalStateException("the site failed on the global tick after "
-                    + lastCompletedTick.index() + " and cannot advance");
+            throw new IllegalStateException("the site failed and cannot advance until it is restarted;"
+                    + " last confirmed global tick " + lastCompletedTick.index());
         StepAttempt attempt = new StepAttempt();
+        advancing = true;
         try {
             SimulationTick target = attempt.targetComputed(nextTick());
-            requireRoomsAt(lastCompletedTick, "is not at the last confirmed global tick", attempt);
+            requireRoomsAt(sessions, lastCompletedTick,
+                    "is not at the last confirmed global tick", attempt);
             advanceRooms(target, attempt);
             return confirm(target);
         } catch (RuntimeException exception) {
             state = State.FAILED;
             lastFailure = attempt.diagnose(lastCompletedTick, roomCodes(), exception);
             throw new DatacenterSiteCoordinationException(lastFailure, exception);
+        } finally {
+            advancing = false;
         }
+    }
+
+    /**
+     * Rebuilds the whole site and leaves it ready at the origin of its logical time.
+     *
+     * <p>A restart is a <b>reconstruction, not a rewind</b>. Every room gets a new session, with a new
+     * model, a new engine, new systems and new input sources, built from the original definition, the
+     * original time step and the original seed policy, which are the whole basis of the rebuild: no
+     * file is read again and no seed, override, configuration or duration changes. The previous
+     * sessions are dropped as a set, never reset: nothing is called on them, so a thermal shutdown, a
+     * disabled cooling unit or any other intervention does not survive, and neither does the physical
+     * state the previous run reached. Replaying what happened is not what this does.
+     *
+     * <p>It can be asked for in any state, {@link State#READY} included, where it still rebuilds, and
+     * after a restart that failed. The coordinator keeps its identity: the same instance ends up owning
+     * a new set of sessions. Nothing is advanced, read or captured while rebuilding, so the first
+     * {@link #step()} afterwards confirms tick {@code 1} again.
+     *
+     * <p>The candidate sessions are assembled and checked <b>before</b> anything of this coordinator is
+     * touched. Only once both succeed is the whole set replaced, the global time put back to the
+     * origin, both diagnoses cleared and the state left {@code READY}; that last part cannot fail. If
+     * either the assembly or the check throws, the candidate is dropped, the site becomes
+     * {@code FAILED}, the previous sessions stay as they were and are not used to advance again, and
+     * the last confirmed global tick and {@link #lastFailure()} are left exactly as they were, same
+     * instance included. What such a failure leaves is {@link #lastRestartFailure()}, and the original
+     * exception propagates unwrapped: a failed restart is not a failed advance, so it never produces a
+     * {@link DatacenterSiteCoordinationException}.
+     *
+     * <p><b>Not reentrant.</b> It cannot be called from inside a {@link #step()}, which is where an
+     * observer runs: rebuilding there would replace the sessions a traversal is walking. Such a call is
+     * rejected before anything is assembled, and the rejection travels out of the read like any other
+     * failure of that read, so the attempt fails the way MS04c describes.
+     *
+     * @throws IllegalStateException if called while {@link #step()} is running
+     * @throws DatacenterConfigValidationException if the site no longer assembles, which would mean the
+     *         definition it was built from had changed underneath
+     * @throws DatacenterBuildException if a room cannot be built or assembled
+     * @throws RuntimeException propagated unwrapped from the assembly or from the checks
+     */
+    void restart() {
+        if (advancing)
+            throw new IllegalStateException("the site cannot be restarted while it is advancing");
+
+        State previous = state;
+        SimulationTick origin = new SimulationTick(0L, Duration.ZERO, timeStep);
+        Map<RoomCode, RoomSimulationSession> candidate;
+        try {
+            candidate = sessionFactory.create(site, timeStep, seedPolicy);
+        } catch (RuntimeException exception) {
+            throw restartFailed(SiteRestartFailurePhase.ASSEMBLY, previous, exception);
+        }
+        try {
+            requireConsistentAssembly(site, candidate, origin);
+        } catch (RuntimeException exception) {
+            throw restartFailed(SiteRestartFailurePhase.VERIFICATION, previous, exception);
+        }
+
+        // Nothing below can fail: the whole set is adopted at once and nothing of the old one is kept.
+        sessions = candidate;
+        lastCompletedTick = origin;
+        lastFailure = null;
+        lastRestartFailure = null;
+        state = State.READY;
+    }
+
+    /**
+     * Records a failed restart and hands back the original exception to throw.
+     *
+     * <p>It touches only what a failed restart owns: the state and the restart diagnosis. The sessions,
+     * the last confirmed global tick and the diagnosis of a failed advance are left untouched, so a
+     * site that was stopped by an advance keeps saying why.
+     *
+     * @param phase where the restart was
+     * @param previous state the site was in when the restart was asked for
+     * @param exception the original exception, of which only type and message are kept
+     * @return {@code exception}, so the caller can throw it unwrapped
+     */
+    private RuntimeException restartFailed(
+            SiteRestartFailurePhase phase,
+            State previous,
+            RuntimeException exception
+    ) {
+        state = State.FAILED;
+        lastRestartFailure = new SiteRestartFailure(phase, previous, lastCompletedTick,
+                exception.getClass(), Optional.ofNullable(exception.getMessage()));
+        return exception;
+    }
+
+    /**
+     * Returns what is known about the restart that failed, if one did.
+     *
+     * <p>Empty until a restart fails, and emptied again by one that succeeds. A second failed restart
+     * replaces it and leaves {@link #lastFailure()} alone, so the two never overwrite each other: a
+     * site can report both why its last advance stopped it and why it could not be rebuilt. A call
+     * rejected because the site is {@code FAILED}, or because a restart was asked for mid-advance, is
+     * not an attempt and changes neither.
+     *
+     * @return the diagnosis of the failed restart, or empty when none failed
+     */
+    Optional<SiteRestartFailure> lastRestartFailure() {
+        return Optional.ofNullable(lastRestartFailure);
     }
 
     /**
@@ -374,26 +543,39 @@ final class DatacenterSiteCoordinator {
      * session it holds, and the temporal start of every room against the global origin.
      *
      * <p>The temporal part is the same check an attempt makes before advancing, so both go through
-     * {@link #requireRoomsAt(SimulationTick, String)}; only the phrase that explains the disagreement
-     * differs.
+     * {@link #requireRoomsAt(Map, SimulationTick, String, StepAttempt)}; only the phrase that explains
+     * the disagreement differs.
+     *
+     * <p><b>It is static, and deliberately so.</b> Construction and {@link #restart()} both check a set
+     * of sessions that the coordinator does not own yet, against the origin that set is supposed to
+     * stand on. Taking both as arguments makes it impossible to consult the current map or the current
+     * tick by accident, which during a restart would check the wrong thing entirely.
+     *
+     * @param site site the candidate must agree with
+     * @param candidate sessions to check, in the order they were assembled
+     * @param origin tick every candidate session must stand on
      *
      * @throws IllegalStateException if any of those invariants does not hold
      */
-    private void requireConsistentAssembly() {
+    private static void requireConsistentAssembly(
+            DatacenterSiteDefinition site,
+            Map<RoomCode, RoomSimulationSession> candidate,
+            SimulationTick origin
+    ) {
         List<RoomCode> declared = site.rooms().stream().map(RoomScopedDatacenterDefinition::roomCode).toList();
-        List<RoomCode> assembled = roomCodes();
+        List<RoomCode> assembled = roomCodesOf(candidate);
         if (!declared.equals(assembled))
             throw new IllegalStateException("assembled rooms do not match the site declaration: declared "
                     + codes(declared) + ", assembled " + codes(assembled));
 
-        for (Map.Entry<RoomCode, RoomSimulationSession> entry : sessions.entrySet()) {
+        for (Map.Entry<RoomCode, RoomSimulationSession> entry : candidate.entrySet()) {
             RoomCode code = entry.getKey();
             RoomSimulationSession session = entry.getValue();
             if (!code.equals(session.roomCode()))
                 throw new IllegalStateException("room '" + code.value() + "' holds the session of room '"
                         + session.roomCode().value() + "'");
         }
-        requireRoomsAt(lastCompletedTick, "does not start at the initial tick", new StepAttempt());
+        requireRoomsAt(candidate, origin, "does not start at the initial tick", new StepAttempt());
     }
 
     /**
@@ -408,14 +590,20 @@ final class DatacenterSiteCoordinator {
      * is how a diagnosis later names it. Construction passes an attempt of its own and discards it: a
      * site that fails to build produces no coordinator, so nothing reads it.
      *
+     * @param rooms sessions to check, which during a restart are the candidate ones
      * @param expected tick every room must stand on
      * @param disagreement phrase describing what the mismatch means, used in the failure message
      * @param attempt tracking to record the disagreement on
      *
      * @throws IllegalStateException if a room stands on a different tick
      */
-    private void requireRoomsAt(SimulationTick expected, String disagreement, StepAttempt attempt) {
-        for (Map.Entry<RoomCode, RoomSimulationSession> entry : sessions.entrySet()) {
+    private static void requireRoomsAt(
+            Map<RoomCode, RoomSimulationSession> rooms,
+            SimulationTick expected,
+            String disagreement,
+            StepAttempt attempt
+    ) {
+        for (Map.Entry<RoomCode, RoomSimulationSession> entry : rooms.entrySet()) {
             SimulationTick tick = entry.getValue().currentTick();
             if (expected.equals(tick)) continue;
             attempt.roomNotReady(entry.getKey(), expected, tick);
