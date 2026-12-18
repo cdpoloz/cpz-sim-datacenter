@@ -38,19 +38,18 @@ import java.util.function.Supplier;
  * error and is rejected as one.</p>
  *
  * <h2>Reuse outside this package</h2>
- * <p>This class is package-private on purpose: MS05a adds no public API. Java has no visibility
- * between sibling packages, so {@code com.cpz.sim.datacenter.factory}, where
- * {@code RoomSimulationSession} lives, cannot reach it as it stands. When a room session has to
- * capture its own step, one of these two bridges is enough and neither is built yet:</p>
- * <ul>
- *   <li>promote this class, or a narrow interface it implements, to public in this package, which
- *       widens the published API by exactly one capture entry point; or</li>
- *   <li>keep it package-private and let {@code history} expose a public factory that hands the
- *       session a {@code Function<SimulationTick, DatacenterSimulationStepSnapshot>}, which widens
- *       the API by one method and keeps the type itself internal.</li>
- * </ul>
- * <p>Until then the only consumers are this package and its tests, which share the package and so
- * can exercise a capture with no history attached.</p>
+ * <p>This class stays package-private, and so does {@link Capture}. Java has no visibility between
+ * sibling packages, so {@code com.cpz.sim.datacenter.factory}, where {@code RoomSimulationSession}
+ * lives, cannot name either of them. The bridge MS05b built is
+ * {@link DatacenterSimulationHistoryRecorder#stepSnapshotCapture}: a single public static factory
+ * that binds one of these providers and hands back a
+ * {@code Function<SimulationTick, DatacenterSimulationStepSnapshot>}, projecting only the step of
+ * each capture. That keeps the published API one method wider and this type internal, which is why
+ * it was preferred over promoting the class itself.</p>
+ *
+ * <p>Everything else outside this package goes through that function. Inside it, the recorder and
+ * the tests use this type directly, which is what lets a capture be exercised with no history
+ * attached and the operational view be read without going through the step snapshot.</p>
  *
  * @author CPZ
  */

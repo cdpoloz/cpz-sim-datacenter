@@ -10,6 +10,7 @@ import com.cpz.sim.foundation.time.SimulationTick;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -220,6 +221,54 @@ public final class DatacenterSimulationHistoryRecorder {
         hotAisleTemperatureHistoryRecorder.ifPresent(recorder -> recorder.record(capture.operationalSnapshot()));
         history.record(stepSnapshot);
         return stepSnapshot;
+    }
+
+    /**
+     * Returns a step capture bound to one simulation, which records nothing anywhere.
+     *
+     * <p>This is the only way to reach the capture from outside this package. A consumer that wants
+     * to look at a finished step, and not to accumulate a series, builds one of these instead of a
+     * recorder: the returned function owns no history, creates none, consults none and writes to
+     * none. It never advances the simulation, never re-reads an input source and never touches the
+     * physical state, so capturing the same completed tick twice over the same state yields
+     * equivalent values.</p>
+     *
+     * <p>The function is bound once and keeps nothing between calls: the two suppliers are read on
+     * every capture, so each snapshot reflects the captures the simulation has published at that
+     * moment. Nothing is cached, so a consumer that wants to retain a step must keep the returned
+     * snapshot, which is immutable and stays valid however far the simulation advances afterwards.
+     * The arguments are checked when the function is built, not on the first capture, and in the
+     * same order and with the same messages a recorder checks them.</p>
+     *
+     * <p>The caller decides which tick to capture, and must pass one its simulation has actually
+     * completed: the capture reads live model state and labels it with the tick it is given, so a
+     * tick that never completed, or one that is no longer the current state, produces a snapshot
+     * that misrepresents it. This signature knows nothing about rooms, sessions or sites; pairing a
+     * capture with an identity is the caller's business.</p>
+     *
+     * @param energySnapshotProvider energy snapshot provider
+     * @param temperatureSnapshotProvider temperature snapshot provider
+     * @param healthSnapshotProvider health snapshot provider
+     * @param operationalSnapshotProvider operational snapshot provider
+     * @param coolingSnapshotSupplier latest cooling snapshot supplier
+     * @param coupledThermalSnapshotSupplier latest coupled room thermal snapshot supplier
+     * @return a function that captures the complete snapshot of the tick it is given
+     *
+     * @throws NullPointerException if any argument is {@code null}
+     */
+    public static Function<SimulationTick, DatacenterSimulationStepSnapshot> stepSnapshotCapture(
+            EnergyConsumptionSnapshotProvider energySnapshotProvider,
+            TemperatureSnapshotProvider temperatureSnapshotProvider,
+            HealthSnapshotProvider healthSnapshotProvider,
+            DatacenterOperationalSnapshotProvider operationalSnapshotProvider,
+            Supplier<Optional<CoolingSnapshot>> coolingSnapshotSupplier,
+            Supplier<Optional<CoupledRoomThermalSnapshot>> coupledThermalSnapshotSupplier
+    ) {
+        DatacenterSimulationStepSnapshotProvider stepSnapshotProvider =
+                new DatacenterSimulationStepSnapshotProvider(energySnapshotProvider, temperatureSnapshotProvider,
+                        healthSnapshotProvider, operationalSnapshotProvider, coolingSnapshotSupplier,
+                        coupledThermalSnapshotSupplier);
+        return tick -> stepSnapshotProvider.capture(tick).stepSnapshot();
     }
 
     /**

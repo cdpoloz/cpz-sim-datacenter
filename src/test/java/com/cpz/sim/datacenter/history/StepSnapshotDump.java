@@ -29,26 +29,29 @@ import java.util.stream.BaseStream;
  * {@code Set.of} order their contents with a per-run salt. Lists keep their own order, which is
  * part of what is being characterized.</p>
  *
+ * <p>This is a test-only helper. It is public so that test packages other than this one can reuse
+ * the same comparison, and it ships in no production artifact.</p>
+ *
  * @author CPZ
  */
-final class StepSnapshotDump {
+public final class StepSnapshotDump {
 
     private StepSnapshotDump() { }
 
     /** Returns the dump of one value under the given root label. */
-    static String of(String label, Object value) {
+    public static String of(String label, Object value) {
         StringBuilder builder = new StringBuilder();
         append(builder, label, value);
         return builder.toString();
     }
 
     /** Returns the dump of one captured step. */
-    static String of(DatacenterSimulationStepSnapshot step) {
+    public static String of(DatacenterSimulationStepSnapshot step) {
         return of("step", step);
     }
 
     /** Returns the dump of a complete history, in recorded order. */
-    static String of(DatacenterSimulationHistory history) {
+    public static String of(DatacenterSimulationHistory history) {
         StringBuilder builder = new StringBuilder();
         builder.append("history.size=").append(history.size()).append('\n');
         builder.append("history.isEmpty=").append(history.isEmpty()).append('\n');
@@ -59,7 +62,7 @@ final class StepSnapshotDump {
     }
 
     /** Returns the dump of every retained hot-aisle series, in the given code order. */
-    static String of(HotAisleTemperatureHistory history, List<String> hotAisleCodes) {
+    public static String of(HotAisleTemperatureHistory history, List<String> hotAisleCodes) {
         StringBuilder builder = new StringBuilder();
         for (String code : hotAisleCodes) {
             List<HotAisleTemperatureSample> samples = history.samples(code);
