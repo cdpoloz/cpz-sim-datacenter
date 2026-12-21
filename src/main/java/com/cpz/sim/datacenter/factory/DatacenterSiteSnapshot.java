@@ -21,12 +21,11 @@ import java.util.Optional;
  * detail is the room's own {@link DatacenterSimulationStepSnapshot}, reused as it is, so nothing is
  * recomputed, flattened or summarised here.
  *
- * <p><b>Pending for MS05d.</b> The agreed final contract also carries a site-wide operational
- * aggregate. It is deliberately absent rather than stubbed: no placeholder field, no empty object, no
- * zeros, no filler {@code NaN} and no {@code Optional} that would let an incomplete site be published
- * as if it were whole. MS05d adds that aggregate to this internal type, before anything about a site
- * snapshot is published. Until then this type stays package-private and the only thing it can say is
- * what it actually holds.
+ * <p>It also carries the site-wide operational aggregate, {@link SiteOperationalSnapshot}, which is
+ * what the site as a whole was doing at that moment: its electricity, its servers and its cooling
+ * capacity. The aggregate is not optional and is never a placeholder — it is computed here, from the
+ * very captures this snapshot validated and ordered, so a site snapshot either describes a whole site
+ * or does not exist.
  *
  * <h2>One way in</h2>
  * <p>{@link #of(DatacenterSiteDefinition, SimulationTick, Map)} is the only way to build one, and it
@@ -58,9 +57,14 @@ final class DatacenterSiteSnapshot {
     /** Unmodifiable view over a map this instance owns, in the declaration order of the site. */
     private final Map<RoomCode, DatacenterSimulationStepSnapshot> rooms;
 
-    private DatacenterSiteSnapshot(SimulationTick tick, Map<RoomCode, DatacenterSimulationStepSnapshot> rooms) {
+    /** What the site as a whole was doing, aggregated from exactly the rooms above. */
+    private final SiteOperationalSnapshot operational;
+
+    private DatacenterSiteSnapshot(SimulationTick tick, Map<RoomCode, DatacenterSimulationStepSnapshot> rooms,
+            SiteOperationalSnapshot operational) {
         this.tick = tick;
         this.rooms = rooms;
+        this.operational = operational;
     }
 
     /**
@@ -99,6 +103,12 @@ final class DatacenterSiteSnapshot {
      * {@link DatacenterSiteDefinition#rooms()}, whatever order it arrived in, and exposed as an
      * unmodifiable view, so later changes to the caller's map never reach the snapshot.
      *
+     * <p>Only once every check above has passed is the operational aggregate computed, once, from
+     * that ordered copy and from nothing else. No aggregate is ever accepted from the caller, so it
+     * cannot describe other rooms, another tick or a set this method never validated; and because it
+     * is computed before the instance exists, a refusal from any of the three aggregations means no
+     * snapshot is returned at all rather than a partial one.
+     *
      * @param site site that declares the rooms, used as the independent reference for codes and order
      * @param tick the completed tick every room shares
      * @param capturesByRoom one capture per declared room, in any order
@@ -108,7 +118,10 @@ final class DatacenterSiteSnapshot {
      *         null value
      * @throws IllegalArgumentException if the map is empty, if the tick is not a completed tick of a
      *         fixed-step clock started at zero, if a declared room is missing, if a room that the site
-     *         does not declare is present, or if a capture does not represent the common tick
+     *         does not declare is present, if a capture does not represent the common tick, or if the
+     *         rooms do not aggregate into a coherent site
+     * @throws IllegalStateException if a room's own cooling capacity totals are inconsistent
+     * @throws ArithmeticException if the server counters of the site overflow a {@code long}
      */
     static DatacenterSiteSnapshot of(
             DatacenterSiteDefinition site,
@@ -121,7 +134,8 @@ final class DatacenterSiteSnapshot {
         if (capturesByRoom.isEmpty()) throw new IllegalArgumentException("capturesByRoom cannot be empty");
         requireCompletedSiteTick(tick);
         requireNoNullEntries(capturesByRoom);
-        return new DatacenterSiteSnapshot(tick, orderedCopy(site, tick, capturesByRoom));
+        Map<RoomCode, DatacenterSimulationStepSnapshot> rooms = orderedCopy(site, tick, capturesByRoom);
+        return new DatacenterSiteSnapshot(tick, rooms, SiteOperationalSnapshot.of(rooms));
     }
 
     /**
@@ -217,6 +231,18 @@ final class DatacenterSiteSnapshot {
      */
     Map<RoomCode, DatacenterSimulationStepSnapshot> rooms() {
         return rooms;
+    }
+
+    /**
+     * Returns what the site as a whole was doing at this step.
+     *
+     * <p>Aggregated from exactly the rooms of {@link #rooms()}, in their declaration order, when this
+     * snapshot was built. It is always present: a site snapshot without it cannot be constructed.
+     *
+     * @return the site-wide electrical, server and cooling aggregate of this step
+     */
+    SiteOperationalSnapshot operational() {
+        return operational;
     }
 
     /**
