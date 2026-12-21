@@ -7,8 +7,9 @@ package com.cpz.sim.datacenter.factory;
  * a message or by the type of the exception. Two failures of the same type in different places carry
  * different phases, and the same place always reports the same phase whatever was thrown there.
  *
- * <p>The order below is the order an attempt goes through them. The three room-scoped phases repeat
- * once per room, and only those name a room that was being advanced.
+ * <p>The order below is the order an attempt goes through them. The three advancing phases repeat once
+ * per room, and so does {@link #ROOM_CAPTURE}, which runs its own traversal after every room advanced.
+ * The last phase is the only global one: it names no room because it is about the site as a whole.
  *
  * @author CPZ
  */
@@ -37,5 +38,25 @@ enum SiteStepFailurePhase {
     RETURNED_TICK_CHECK,
 
     /** Checking the clock one room reports after returning, which did not match the target. */
-    ROOM_CLOCK_CHECK
+    ROOM_CLOCK_CHECK,
+
+    /**
+     * Taking the capture of one room, after <b>every</b> room of the site already advanced.
+     *
+     * <p>It covers the three things one entry of that second traversal does: checking that the key and
+     * the identity of the session it holds are the same room, checking that the live clock of that room
+     * still stands on the target, and asking it for its capture. The room it names is the one being
+     * captured, and because the advancing traversal finished before this phase begins, every room is a
+     * completed one and none is pending — the failing capture included.
+     */
+    ROOM_CAPTURE,
+
+    /**
+     * Building, validating and aggregating the site snapshot out of the captures of every room.
+     *
+     * <p>This is a failure of the <b>site</b>, not of a room: by now every room advanced and every
+     * capture was taken, and what failed is the candidate as a whole. No room is named, because naming
+     * one would attribute to it a failure that belongs to the set, and every room counts as completed.
+     */
+    SITE_SNAPSHOT_ASSEMBLY
 }

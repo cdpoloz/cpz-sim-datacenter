@@ -32,10 +32,13 @@ import java.util.Optional;
  *        untouched
  * @param targetTick tick the attempt asked the rooms for, absent when it had not been computed yet
  * @param room room the failure is about, absent when no particular room is involved
- * @param completedRooms rooms that completed this attempt, in declaration order, never including
- *        {@code room}
+ * @param completedRooms rooms that completed the advancing traversal of this attempt, in declaration
+ *        order. It excludes {@code room} while the traversal is still running, and it includes it from
+ *        {@link SiteStepFailurePhase#ROOM_CAPTURE} onwards, where every room already advanced and a
+ *        later failure takes none of that away
  * @param pendingRooms rooms that did not run this attempt, in declaration order; it includes
- *        {@code room} only in {@link SiteStepFailurePhase#ROOM_READINESS_CHECK}, where no room ran
+ *        {@code room} only in {@link SiteStepFailurePhase#ROOM_READINESS_CHECK}, where no room ran, and
+ *        it is empty once the advancing traversal completed
  * @param expectedTick tick a room was required to stand on, present only for a temporal disagreement
  * @param observedTick tick that room actually reported, present only for a temporal disagreement
  * @param causeType runtime type of the original exception

@@ -187,7 +187,58 @@ class DatacenterSiteCoordinatorDiagnosisTest {
         assertSame(cause, thrown.getCause(), "the diagnosis does not hide the cause");
     }
 
-    // 3. No diagnosis while things go well, and isolation
+    // 3. The boundary just past the last room
+
+    @Test
+    void shouldDiagnoseAFailureRaisedAfterEveryRoomAdvancedWithoutRunningOffTheRoomLists() {
+        // Past the last room the advancing traversal is over and every room counts as completed. A
+        // diagnosis that kept slicing the pending ones from the count of completed ones would index
+        // one past the end here, and that secondary failure would replace the original cause with an
+        // IndexOutOfBoundsException raised inside the diagnosis itself.
+        RoomCode z = new RoomCode("ROOM-Z");
+        RoomCode m = new RoomCode("ROOM-M");
+        IllegalStateException cause = new IllegalStateException("capture refused in ROOM-A");
+        DatacenterSiteCoordinator coordinator = new DatacenterSiteCoordinator(
+                site("ROOM-Z", "ROOM-M", "ROOM-A"), STEP, RoomSeedPolicy.of(1234L),
+                failingCaptureOf(ROOM_A, cause));
+
+        DatacenterSiteCoordinationException thrown = failingStep(coordinator);
+        SiteStepFailure failure = thrown.failure();
+
+        assertSame(cause, thrown.getCause(),
+                "the original cause survives, with no secondary exception on top of it");
+        assertEquals(SiteStepFailurePhase.ROOM_CAPTURE, failure.phase());
+        assertEquals(Optional.of(ROOM_A), failure.room(),
+                "the room being captured is identifiable and is named");
+        assertEquals(List.of(z, m, ROOM_A), failure.completedRooms(),
+                "every room advanced, the one whose capture failed included");
+        assertEquals(List.of(), failure.pendingRooms(), "nothing was left pending behind the last room");
+        assertEquals(Optional.of(tickAt(1)), failure.targetTick());
+        assertEquals(tickAt(0), failure.lastCompletedTick(), "the origin is untouched");
+        assertEquals(IllegalStateException.class, failure.causeType());
+        assertEquals(Optional.of("capture refused in ROOM-A"), failure.causeMessage());
+        assertEquals(DatacenterSiteCoordinator.State.FAILED, coordinator.state());
+    }
+
+    /**
+     * Fails the capture of one room, at the real point where that capture is about to be taken.
+     *
+     * <p>Every room of the site has advanced by then, which is the boundary under test: the advancing
+     * traversal is over and its count has reached the number of declared rooms. The failure is induced
+     * <em>just before</em> the capture rather than from inside it, which the phase and the room of the
+     * diagnosis describe exactly the same way. It observes two immutable values and holds nothing.
+     */
+    private static SitePublicationObserver failingCaptureOf(RoomCode room, RuntimeException failure) {
+        return new SitePublicationObserver() {
+
+            @Override
+            public void beforeCapture(RoomCode capturing, SimulationTick tick) {
+                if (capturing.equals(room)) throw failure;
+            }
+        };
+    }
+
+    // 4. No diagnosis while things go well, and isolation
 
     @Test
     void shouldKeepNoDiagnosisWhileTheSiteSucceedsAndLeaveHealthySitesAlone() {
