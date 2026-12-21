@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use this software in your research, please cite it as follows."
+type: software
+title: "CPZ SIM Datacenter"
+authors:
+  - family-names: "Polo Zamora"
+    given-names: "Carlos"
+    website: "https://github.com/cdpoloz"
+version: "0.1.0-alpha.1"
+repository-code: "https://github.com/cdpoloz/cpz-sim-datacenter"
+license: Apache-2.0
