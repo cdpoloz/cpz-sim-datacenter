@@ -209,16 +209,60 @@ public record DatacenterOperationalSnapshot(
     }
 
     /**
-     * Returns the fraction of available thermal cooling capacity used at this tick.
-     * Room zones contribute their used and allocated capacity. Dedicated rack units
-     * contribute their actual heat extraction and enabled nominal capacity.
+     * The thermal cooling capacity this tick used, and the capacity it had available.
      *
-     * @return a fraction in {@code [0.0, 1.0]}, or empty when both cooling captures are absent.
-     *         A capture with zero available capacity returns {@code 0.0}.
+     * <p>Both are heat, in watts, and neither is electrical power. Room zones contribute the
+     * capacity they used and the capacity allocated to them; dedicated rack units contribute the
+     * heat they actually extracted and their enabled nominal capacity.
+     *
+     * <p>The two totals are published together because a caller that has to add capacity across
+     * several captures needs them separately: the combined utilization of a group is the quotient
+     * of the summed totals, which cannot be recovered from the individual quotients.
+     *
+     * @param usedWatts thermal capacity used at this tick, never negative
+     * @param availableWatts thermal capacity available at this tick, never less than
+     *        {@code usedWatts}
+     *
+     * @author CPZ
+     */
+    public record CoolingCapacityTotals(double usedWatts, double availableWatts) {
+
+        /**
+         * Creates a pair of thermal capacity totals.
+         *
+         * @throws IllegalArgumentException if either total is not finite, if {@code usedWatts} is
+         *         negative, or if more capacity was used than was available
+         */
+        public CoolingCapacityTotals {
+            if (!Double.isFinite(usedWatts) || !Double.isFinite(availableWatts))
+                throw new IllegalArgumentException("cooling capacity totals must be finite: used="
+                        + usedWatts + " W, available=" + availableWatts + " W");
+            if (usedWatts < 0.0)
+                throw new IllegalArgumentException("usedWatts must not be negative: " + usedWatts + " W");
+            if (usedWatts > availableWatts)
+                throw new IllegalArgumentException("usedWatts must not exceed availableWatts: used="
+                        + usedWatts + " W, available=" + availableWatts + " W");
+        }
+
+        /**
+         * Returns the fraction of the available capacity that was used.
+         *
+         * @return a fraction in {@code [0.0, 1.0]}; zero available capacity returns {@code 0.0}
+         */
+        public double utilization() {
+            return availableWatts == 0.0 ? 0.0 : usedWatts / availableWatts;
+        }
+    }
+
+    /**
+     * Returns the thermal cooling capacity used and available at this tick.
+     *
+     * @return both totals, or empty when both cooling captures are absent. A capture with zero
+     *         available capacity still returns totals, both of them zero.
      * @throws IllegalStateException if the captured capacity totals are non-finite or inconsistent
      */
-    public OptionalDouble globalCoolingCapacityUtilization() {
-        if (roomCoolingSnapshot.isEmpty() && rackCoolingSnapshot.isEmpty()) return OptionalDouble.empty();
+    public Optional<CoolingCapacityTotals> coolingCapacityTotals() {
+        if (roomCoolingSnapshot.isEmpty() && rackCoolingSnapshot.isEmpty()) return Optional.empty();
 
         var zones = roomCoolingSnapshot.map(CoolingSnapshot::zones).orElseGet(List::of);
         double usedWatts = zones.stream().mapToDouble(CoolingZoneSnapshot::usedCoolingCapacityWatts).sum()
@@ -229,7 +273,25 @@ public record DatacenterOperationalSnapshot(
                         .mapToDouble(unit -> unit.equipment().currentCoolingPowerWatts()).sum()).orElse(0.0);
         if (!Double.isFinite(usedWatts) || !Double.isFinite(availableWatts) || usedWatts > availableWatts)
             throw new IllegalStateException("global cooling capacity totals must be finite and used capacity cannot exceed available capacity");
-        return OptionalDouble.of(availableWatts == 0.0 ? 0.0 : usedWatts / availableWatts);
+        return Optional.of(new CoolingCapacityTotals(usedWatts, availableWatts));
+    }
+
+    /**
+     * Returns the fraction of available thermal cooling capacity used at this tick.
+     * Room zones contribute their used and allocated capacity. Dedicated rack units
+     * contribute their actual heat extraction and enabled nominal capacity.
+     *
+     * <p>This is {@link CoolingCapacityTotals#utilization()} of {@link #coolingCapacityTotals()},
+     * computed from the very same totals and in the very same order.
+     *
+     * @return a fraction in {@code [0.0, 1.0]}, or empty when both cooling captures are absent.
+     *         A capture with zero available capacity returns {@code 0.0}.
+     * @throws IllegalStateException if the captured capacity totals are non-finite or inconsistent
+     */
+    public OptionalDouble globalCoolingCapacityUtilization() {
+        Optional<CoolingCapacityTotals> totals = coolingCapacityTotals();
+        if (totals.isEmpty()) return OptionalDouble.empty();
+        return OptionalDouble.of(totals.orElseThrow().utilization());
     }
 
     private static double roomAvailableCoolingCapacityWatts(CoolingSnapshot room) {

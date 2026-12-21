@@ -7,8 +7,15 @@ package com.cpz.sim.datacenter.factory;
  * a message or by the type of the exception. Two failures of the same type in different places carry
  * different phases, and the same place always reports the same phase whatever was thrown there.
  *
- * <p>The order below is the order an attempt goes through them. The three room-scoped phases repeat
- * once per room, and only those name a room that was being advanced.
+ * <p>The order below is the order an attempt goes through them. The three advancing phases repeat once
+ * per room, and so does {@link #ROOM_CAPTURE}, which runs its own traversal after every room advanced.
+ * Two of them name no room, for opposite reasons: {@link #TARGET_PREPARATION} because no room has been
+ * reached yet, and {@link #SITE_SNAPSHOT_ASSEMBLY} because it is about the site as a whole. The other
+ * five are reached with one room in hand, and the one they name is the room they were on.
+ *
+ * <p>Where the phase falls also says what the attempt had captured, which
+ * {@link SiteStepFailure#capturedRooms()} reports: nothing at all in the five phases before
+ * {@link #ROOM_CAPTURE}, because capturing starts only after every room advanced.
  *
  * @author CPZ
  */
@@ -37,5 +44,30 @@ enum SiteStepFailurePhase {
     RETURNED_TICK_CHECK,
 
     /** Checking the clock one room reports after returning, which did not match the target. */
-    ROOM_CLOCK_CHECK
+    ROOM_CLOCK_CHECK,
+
+    /**
+     * Taking the capture of one room, after <b>every</b> room of the site already advanced.
+     *
+     * <p>It covers the three things one entry of that second traversal does: checking that the key and
+     * the identity of the session it holds are the same room, checking that the live clock of that room
+     * still stands on the target, and asking it for its capture. The room it names is the one being
+     * captured, and because the advancing traversal finished before this phase begins, every room is a
+     * completed one and none is pending — the failing capture included.
+     *
+     * <p>Advancing is not capturing, though: the room this phase names is where the capture traversal
+     * stopped, so whichever of those three things failed, its capture was not obtained and it is the
+     * one room past the end of {@link SiteStepFailure#capturedRooms()}.
+     */
+    ROOM_CAPTURE,
+
+    /**
+     * Building, validating and aggregating the site snapshot out of the captures of every room.
+     *
+     * <p>This is a failure of the <b>site</b>, not of a room: by now every room advanced and every
+     * capture was taken, and what failed is the candidate as a whole. No room is named, because naming
+     * one would attribute to it a failure that belongs to the set, and every room counts as completed
+     * and as captured: a candidate the site refuses does not take those captures back.
+     */
+    SITE_SNAPSHOT_ASSEMBLY
 }

@@ -482,6 +482,9 @@ class DatacenterSiteCoordinatorIntegrationTest {
                 new DatacenterSiteCoordinator(site(uncoupled), step, RoomSeedPolicy.of(1234L));
 
         assertAdvancesTo(coordinator, 1L, step, codes);
+        DatacenterSiteSnapshot published = coordinator.lastSnapshot().orElseThrow();
+        assertEquals(tickAt(1, step), published.tick(), "the first tick published its own snapshot");
+        assertEquals(codes, List.copyOf(published.rooms().keySet()));
 
         DatacenterSiteCoordinationException thrown =
                 assertThrows(DatacenterSiteCoordinationException.class, coordinator::step);
@@ -496,14 +499,23 @@ class DatacenterSiteCoordinatorIntegrationTest {
         assertEquals(Optional.empty(), failure.room(), "no room is involved");
         assertEquals(List.of(), failure.completedRooms());
         assertEquals(codes, failure.pendingRooms(), "every room is still pending");
+        assertEquals(List.of(), failure.capturedRooms(),
+                "capturing never started, so no capture is implied by the absent target either");
         assertEquals(tickAt(1, step), failure.lastCompletedTick());
 
         assertEquals(DatacenterSiteCoordinator.State.FAILED, coordinator.state());
         assertEquals(tickAt(1, step), coordinator.lastCompletedTick(), "the confirmed tick is untouched");
+        // The failure happened before any room was touched, so the publication of the previous tick is
+        // untouched too: the same instance, still describing tick 1.
+        assertSame(published, coordinator.lastSnapshot().orElseThrow(),
+                "an attempt that never started keeps the whole published pair");
+        assertEquals(tickAt(1, step), published.tick());
 
         // And the site is rebuildable from there like any other failed one.
         coordinator.restart();
         assertReadyAtOrigin(coordinator, step);
+        assertEquals(Optional.empty(), coordinator.lastSnapshot(), "a rebuilt site publishes nothing");
         assertAdvancesTo(coordinator, 1L, step, codes);
+        assertEquals(1L, coordinator.lastSnapshot().orElseThrow().tick().index());
     }
 }

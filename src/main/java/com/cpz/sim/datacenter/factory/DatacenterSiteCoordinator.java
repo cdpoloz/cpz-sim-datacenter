@@ -3,12 +3,15 @@ package com.cpz.sim.datacenter.factory;
 import com.cpz.sim.datacenter.config.definition.DatacenterSiteDefinition;
 import com.cpz.sim.datacenter.config.definition.RoomScopedDatacenterDefinition;
 import com.cpz.sim.datacenter.config.validation.DatacenterConfigValidationException;
+import com.cpz.sim.datacenter.history.DatacenterSimulationStepSnapshot;
 import com.cpz.sim.datacenter.model.RoomCode;
 import com.cpz.sim.foundation.time.SimulationTick;
 
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -31,6 +34,26 @@ import java.util.Optional;
  * <p><b>Sequential and single-threaded.</b> One {@code step()} visits the rooms one after another, in
  * declaration order, on the calling thread. There is no parallelism, no speculative execution and no
  * second engine, and an instance must be used from a single thread: nothing here is synchronized.
+ * Atomicity below is <em>logical</em>, not thread-safety: it is about what a reader of this object can
+ * observe between two of its own calls, and no guarantee is made across threads.
+ *
+ * <h2>What one advance publishes</h2>
+ * <p>A confirmed tick does not travel alone. Every advance that completes also publishes the snapshot
+ * of that very step, {@link DatacenterSiteSnapshot}, holding one capture per room and the operational
+ * aggregate of the site, and the two are kept as a <b>single immutable pair</b>: the confirmed tick and
+ * its snapshot are written once, together, and are read together through {@link #lastCompletedTick()}
+ * and {@link #lastSnapshot()}. There is no window in which the tick has moved and the snapshot has not,
+ * nor the other way round.
+ *
+ * <p>While an advance is being prepared — the rooms advancing, the captures being taken, the candidate
+ * being built and validated — a reader still sees the <em>previous</em> pair, whichever it was, and the
+ * previous state. Nothing partial is ever published: either the whole new pair replaces the whole old
+ * one, or neither moves. Reading is pure: {@link #lastSnapshot()} hands back what was published and
+ * builds, captures, aggregates and advances nothing, so consulting a site never costs it a sample.
+ *
+ * <p>Only the last publication is retained. Earlier snapshots are not kept here and are not reachable
+ * from here; a caller that wants a history keeps the values {@link #lastSnapshot()} handed it, which go
+ * on describing their own step however far the site runs afterwards, and survive a {@link #restart()}.
  *
  * <h2>Global time and the meaning of tick zero</h2>
  * <p>{@link #lastCompletedTick()} is the logical time of the <em>site</em>: the last global advance that
@@ -43,7 +66,11 @@ import java.util.Optional;
  * <p>Foundation advances a clock before it runs the systems, so equal indices never prove that a tick
  * finished: a room can fail with its own clock already standing on the requested tick. That is why the
  * site keeps its own value instead of reading one of the rooms, and why only a complete, verified
- * traversal confirms it.
+ * traversal, followed by a complete, verified capture of every room, confirms it.
+ *
+ * <p>The origin publishes no snapshot: {@link #lastSnapshot()} is empty there, and it is empty again
+ * after a successful {@link #restart()}. A snapshot of tick {@code 0} is never produced, because no
+ * step ran to be described.
  *
  * <h2>States</h2>
  * <p>{@link State} declares the three states of the site. A successful construction reaches
@@ -69,10 +96,11 @@ import java.util.Optional;
  * <p>Confirming the global tick and restoring internal state are different things, and this class only
  * does the first. When an attempt fails, the rooms that already advanced keep their mutated models and
  * their moved clocks, and the failing room keeps whatever its systems left behind: there is no rollback,
- * no retry and no compensation. What is protected is the <em>published</em> logical time, which stays on
- * the last tick that completed everywhere. A desynchronized site is not repaired room by room either:
- * {@link #restart()} replaces every session at once, which is a new run from the origin, not a recovery
- * of the one that failed.
+ * no retry and no compensation. What is protected is the <em>published</em> pair, time and snapshot,
+ * which stays exactly as the last complete advance left it, same instances included — a failure after
+ * every room moved does not degrade it, replace it or empty it. A desynchronized site is not repaired
+ * room by room either: {@link #restart()} replaces every session at once, which is a new run from the
+ * origin, not a recovery of the one that failed.
  *
  * <h2>What a failed attempt leaves behind</h2>
  * <p>A failing attempt throws a {@link DatacenterSiteCoordinationException} whose cause is the original
@@ -84,9 +112,9 @@ import java.util.Optional;
  * {@link SiteRestartFailure} instead, so the two diagnoses never overwrite each other.
  *
  * <h2>Limits of this phase</h2>
- * <p>The observable guarantee is the state, the confirmed tick and the two diagnoses, and nothing else.
- * Recovering one room on its own, snapshots and their publication, history and replay are not part of
- * it. This class stays internal to the package.
+ * <p>The observable guarantee is the state, the confirmed tick, the published snapshot of that tick and
+ * the two diagnoses, and nothing else. Recovering one room on its own, a history of past publications,
+ * targeted operations and replay are not part of it. This class stays internal to the package.
  *
  * @author CPZ
  */
@@ -130,13 +158,28 @@ final class DatacenterSiteCoordinator {
     private final DatacenterSiteSessionFactory sessionFactory;
 
     /**
+     * Watches the capture and the assembly of a step, which no source read can reach; it holds nothing
+     * and is {@link SitePublicationObserver#NONE} unless a caller inside the package supplied one.
+     */
+    private final SitePublicationObserver publicationObserver;
+
+    /**
      * The owned sessions, in declaration order and keyed by room code; never exposed. Replaced as a
      * whole by a successful restart, and never mutated entry by entry.
      */
     private Map<RoomCode, RoomSimulationSession> sessions;
 
+    /**
+     * The confirmed tick and the snapshot of that very step, as one value.
+     *
+     * <p>Holding them in a single immutable pair is what makes a confirmation atomic in the only sense
+     * this class promises: one reference write publishes both, so no reader can catch a moved tick next
+     * to a stale snapshot. A candidate pair is built and verified in full before this field is touched,
+     * and replacing it is the last thing an advance does.
+     */
+    private Publication published;
+
     /** Mutable because an advance moves them and a restart resets them; none of them has a setter. */
-    private SimulationTick lastCompletedTick;
     private State state;
     private SiteStepFailure lastFailure;
     private SiteRestartFailure lastRestartFailure;
@@ -157,6 +200,26 @@ final class DatacenterSiteCoordinator {
      * {@code finally}, because a rejected call never sets it.
      */
     private boolean advancing;
+
+    /**
+     * Set while {@link #restart()} is running, so that a reentrant {@link #step()} or
+     * {@link #restart()} can be rejected.
+     *
+     * <p>{@link #advancing} does not cover a rebuild, and a rebuild calls out too: the
+     * {@link SitePublicationObserver} runs between its stages, with the candidate half-prepared and
+     * the old sessions still in place. Anything started from there would work on a site that is about
+     * to be replaced. A nested advance would move the rooms the rebuild is about to drop and publish a
+     * tick the site never really reached; a nested rebuild would replace the sessions and the
+     * publication the outer rebuild is still deciding about, and on its way out would clear this very
+     * flag and leave the outer one unprotected. Either way the outer rebuild could then fail and leave
+     * behind a published pair that no completed advance ever produced.
+     *
+     * <p>Like {@link #advancing} it is not a state of the site, nothing outside this class can see it,
+     * and it is not a lock: a coordinator is used from a single thread. Only the outermost rebuild
+     * clears it, in its {@code finally}, because a rejected call never sets it. Queries stay available
+     * throughout, and they keep answering with the publication the rebuild has not replaced yet.
+     */
+    private boolean restarting;
 
     /**
      * Assembles a site and leaves it ready at the origin of its logical time.
@@ -181,7 +244,7 @@ final class DatacenterSiteCoordinator {
      *         would mean the assembly stage broke its own contract
      */
     DatacenterSiteCoordinator(DatacenterSiteDefinition site, Duration timeStep, RoomSeedPolicy seedPolicy) {
-        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory());
+        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(), SitePublicationObserver.NONE);
     }
 
     /**
@@ -209,31 +272,86 @@ final class DatacenterSiteCoordinator {
             RoomSeedPolicy seedPolicy,
             WorkloadReadObserver workloadReadObserver
     ) {
-        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(workloadReadObserver));
+        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(workloadReadObserver),
+                SitePublicationObserver.NONE);
+    }
+
+    /**
+     * Assembles a site whose publication stages are reported to an observer.
+     *
+     * <p>Same construction as the three-argument form in every other respect. The observer learns, by
+     * value, which room is about to be captured and when the candidate is about to be assembled, which
+     * is how code inside the package can watch, or interrupt, the two stages that no source read
+     * reaches; see {@link SitePublicationObserver}.
+     *
+     * @param site site to own, validated as a whole by the assembly stage
+     * @param timeStep simulated duration of one step, shared by every room
+     * @param seedPolicy policy that resolves the seed of each room
+     * @param publicationObserver observer notified before each capture and before the assembly
+     *
+     * @throws NullPointerException if any argument is {@code null}
+     * @see #DatacenterSiteCoordinator(DatacenterSiteDefinition, Duration, RoomSeedPolicy)
+     */
+    DatacenterSiteCoordinator(
+            DatacenterSiteDefinition site,
+            Duration timeStep,
+            RoomSeedPolicy seedPolicy,
+            SitePublicationObserver publicationObserver
+    ) {
+        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(), publicationObserver);
+    }
+
+    /**
+     * Assembles a site that reports both its workload reads and its publication stages.
+     *
+     * <p>The two observers are independent and watch different moments of the same attempt: one the
+     * execution of the rooms, the other what happens once every room has advanced.
+     *
+     * @param site site to own, validated as a whole by the assembly stage
+     * @param timeStep simulated duration of one step, shared by every room
+     * @param seedPolicy policy that resolves the seed of each room
+     * @param workloadReadObserver observer notified on every effective workload read
+     * @param publicationObserver observer notified before each capture and before the assembly
+     *
+     * @throws NullPointerException if any argument is {@code null}
+     * @see #DatacenterSiteCoordinator(DatacenterSiteDefinition, Duration, RoomSeedPolicy)
+     */
+    DatacenterSiteCoordinator(
+            DatacenterSiteDefinition site,
+            Duration timeStep,
+            RoomSeedPolicy seedPolicy,
+            WorkloadReadObserver workloadReadObserver,
+            SitePublicationObserver publicationObserver
+    ) {
+        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(workloadReadObserver),
+                publicationObserver);
     }
 
     /**
      * Assembles the site with a given assembly stage and fixes the origin of its logical time.
      *
      * <p>The one place where the sessions are built, the arguments are kept and the site is checked,
-     * shared by both public forms. Nothing is published until it returns: no reference to this
+     * shared by every other form. Nothing is published until it returns: no reference to this
      * coordinator escapes, and the state becomes {@code READY} only after the checks pass.
      */
     private DatacenterSiteCoordinator(
             DatacenterSiteDefinition site,
             Duration timeStep,
             RoomSeedPolicy seedPolicy,
-            DatacenterSiteSessionFactory sessionFactory
+            DatacenterSiteSessionFactory sessionFactory,
+            SitePublicationObserver publicationObserver
     ) {
+        Objects.requireNonNull(publicationObserver, "publicationObserver cannot be null");
         Map<RoomCode, RoomSimulationSession> assembled = sessionFactory.create(site, timeStep, seedPolicy);
         SimulationTick origin = new SimulationTick(0L, Duration.ZERO, timeStep);
         requireConsistentAssembly(site, assembled, origin);
+        this.publicationObserver = publicationObserver;
         this.sessions = assembled;
         this.site = site;
         this.timeStep = timeStep;
         this.seedPolicy = seedPolicy;
         this.sessionFactory = sessionFactory;
-        this.lastCompletedTick = origin;
+        this.published = Publication.atOrigin(origin);
         this.state = State.READY;
     }
 
@@ -252,10 +370,39 @@ final class DatacenterSiteCoordinator {
      * <p>After construction this is the origin, index {@code 0} with zero elapsed time, which means no
      * tick has run. The common step is {@link SimulationTick#deltaTime()}.
      *
+     * <p>It is one half of the published pair, and {@link #lastSnapshot()} is the other: both are read
+     * from the same immutable value, so a tick of index {@code n} is always accompanied by the snapshot
+     * of {@code n}, or — only at the origin and after a restart — by no snapshot at all.
+     *
      * @return the last completed global tick, never {@code null}
      */
     SimulationTick lastCompletedTick() {
-        return lastCompletedTick;
+        return published.tick();
+    }
+
+    /**
+     * Returns the snapshot of the last global advance that completed, if one did.
+     *
+     * <p>Empty at the origin of a site and empty again after a successful {@link #restart()}, because
+     * no step has been taken: a snapshot of tick {@code 0} does not exist. Once an advance confirms, it
+     * holds the snapshot of exactly that tick, the one built and validated before the tick was
+     * confirmed, and it keeps holding it until the next advance confirms another.
+     *
+     * <p><b>A pure query.</b> It captures nothing, builds nothing, aggregates nothing and advances
+     * nothing: it hands back a value that already exists. Calling it any number of times reads no input
+     * sample, consumes no random generator, writes no history and leaves the rooms exactly where they
+     * were — including while the site is {@code FAILED}, where it keeps returning the same instance the
+     * last complete advance published.
+     *
+     * <p>What it hands back retains no live state: a {@link DatacenterSiteSnapshot} is a set of
+     * immutable values, so holding one neither pins a session nor lets anything reach a model, an
+     * engine, a source or the map of sessions. Keeping the snapshots of earlier steps is the caller's
+     * own business; this coordinator retains only the last one.
+     *
+     * @return the snapshot of the last confirmed global tick, or empty when none has been confirmed
+     */
+    Optional<DatacenterSiteSnapshot> lastSnapshot() {
+        return Optional.ofNullable(published.snapshot());
     }
 
     /**
@@ -283,32 +430,42 @@ final class DatacenterSiteCoordinator {
      * must be {@link State#READY} or {@link State#ACTIVE}: a {@code FAILED} site rejects the call
      * before any room is touched, and that rejection is not an attempt, so it changes nothing.
      *
-     * <p><b>Not reentrant.</b> It cannot be called from inside another advance, which is where an
-     * observer runs. Such a call is rejected before an attempt exists: it looks at no room, advances
-     * nothing, diagnoses nothing, and leaves the state, the confirmed tick and the protection of the
-     * advance already in progress untouched, so only that outer advance ever releases it. If the
-     * observer lets the rejection escape, the outer attempt treats it as any other failure of that
-     * read; if it swallows it and returns normally, the outer attempt carries on and can still confirm
-     * its tick.
+     * <p><b>Not reentrant.</b> It cannot be called from inside another advance, nor from inside a
+     * {@link #restart()}, which are the two places an observer runs. Such a call is rejected before an
+     * attempt exists: it looks at no room, advances nothing, diagnoses nothing, and leaves the state,
+     * the confirmed tick, the published snapshot and the protection of the operation already in
+     * progress untouched, so only that outer operation ever releases it. If the observer lets the
+     * rejection escape, the outer operation treats it as any other failure of the stage it was in; if
+     * it swallows it and returns normally, the outer operation carries on and can still finish.
      *
      * <p>The attempt starts from the last confirmed global tick, computes the next one with exact
      * arithmetic, requires every room to stand exactly on that confirmed tick, and only then advances
-     * the rooms one by one in declaration order, checking each one landed where it was asked to. The
-     * global tick is confirmed last, after every room has returned normally and been verified: a
-     * complete, verified traversal is what proves the tick finished.
+     * the rooms one by one in declaration order, checking each one landed where it was asked to.
      *
-     * <p>On failure the site becomes {@code FAILED}, the last confirmed global tick is left untouched,
-     * a {@link SiteStepFailure} describing the attempt is retained and thrown inside a
+     * <p><b>Two traversals, then one write.</b> Only once the whole site has advanced does a second
+     * traversal take the captures, one per room, again in declaration order, each one from the very
+     * session its key holds. Those captures become a candidate {@link DatacenterSiteSnapshot}, which is
+     * validated and aggregated in full, and only then are the tick and that snapshot confirmed
+     * together, as one pair, in a single write that cannot fail. A complete, verified advance followed
+     * by a complete, verified publication is what proves the tick finished; until that write, a reader
+     * sees the previous pair and the previous state.
+     *
+     * <p>On failure the site becomes {@code FAILED}, the published pair is left untouched — the same
+     * tick and the same snapshot instance it already held, or none if it held none — a
+     * {@link SiteStepFailure} describing the attempt is retained and thrown inside a
      * {@link DatacenterSiteCoordinationException} whose direct cause is the original exception, wrapped
-     * exactly once. The rooms are neither rewound nor retried, and the rooms after the failing one are
-     * not visited; see the class note on confirming time versus undoing work. A thermal alert or an
-     * {@code OFFLINE} server is a valid simulated state, not a failure: only an exception is.
+     * exactly once. That holds wherever the attempt was: a room that threw, a capture that threw, or a
+     * candidate the site snapshot refused. The rooms are neither rewound nor retried, and no partial
+     * map, candidate or aggregate is ever published; see the class note on confirming time versus
+     * undoing work. A thermal alert or an {@code OFFLINE} server is a valid simulated state, not a
+     * failure: only an exception is.
      *
      * @return the global tick this call confirmed, equal to what {@link #lastCompletedTick()} returns
-     *         from now on
+     *         from now on, and the tick of the snapshot {@link #lastSnapshot()} now holds
      *
-     * @throws IllegalStateException if the site is already advancing, or if it is {@code FAILED};
-     *         thrown before any room is touched and without replacing the diagnosis of a failed attempt
+     * @throws IllegalStateException if the site is already advancing, if it is being restarted, or if
+     *         it is {@code FAILED}; thrown before any room is touched and without replacing the
+     *         diagnosis of a failed attempt or releasing the guard of the operation in progress
      * @throws DatacenterSiteCoordinationException if the attempt fails, carrying the diagnosis and the
      *         original exception as its cause
      */
@@ -316,20 +473,23 @@ final class DatacenterSiteCoordinator {
         if (advancing)
             throw new IllegalStateException("the site is already advancing and cannot be advanced again"
                     + " from inside that advance");
+        if (restarting)
+            throw new IllegalStateException("the site is being restarted and cannot advance from inside"
+                    + " that restart");
         if (state == State.FAILED)
             throw new IllegalStateException("the site failed and cannot advance until it is restarted;"
-                    + " last confirmed global tick " + lastCompletedTick.index());
+                    + " last confirmed global tick " + published.tick().index());
         StepAttempt attempt = new StepAttempt();
         advancing = true;
         try {
             SimulationTick target = attempt.targetComputed(nextTick());
-            requireRoomsAt(sessions, lastCompletedTick,
+            requireRoomsAt(sessions, published.tick(),
                     "is not at the last confirmed global tick", attempt);
             advanceRooms(target, attempt);
-            return confirm(target);
+            return confirm(prepare(target, attempt));
         } catch (RuntimeException exception) {
             state = State.FAILED;
-            lastFailure = attempt.diagnose(lastCompletedTick, roomCodes(), exception);
+            lastFailure = attempt.diagnose(published.tick(), roomCodes(), exception);
             throw new DatacenterSiteCoordinationException(lastFailure, exception);
         } finally {
             advancing = false;
@@ -350,24 +510,47 @@ final class DatacenterSiteCoordinator {
      * <p>It can be asked for in any state, {@link State#READY} included, where it still rebuilds, and
      * after a restart that failed. The coordinator keeps its identity: the same instance ends up owning
      * a new set of sessions. Nothing is advanced, read or captured while rebuilding, so the first
-     * {@link #step()} afterwards confirms tick {@code 1} again.
+     * {@link #step()} afterwards confirms tick {@code 1} again, and publishes the snapshot of it.
      *
-     * <p>The candidate sessions are assembled and checked <b>before</b> anything of this coordinator is
-     * touched. Only once both succeed is the whole set replaced, the global time put back to the
-     * origin, both diagnoses cleared and the state left {@code READY}; that last part cannot fail. If
-     * either the assembly or the check throws, the candidate is dropped, the site becomes
+     * <p>It also takes the publication back to the origin: {@link #lastSnapshot()} is empty again, the
+     * way it was before the first advance. Snapshots the caller kept are untouched by this — they are
+     * values, not views, and they go on describing the run that produced them.
+     *
+     * <p>The candidate sessions are assembled and checked, and the pair that will replace the published
+     * one is prepared, <b>before</b> anything of this coordinator is touched. Only once all of that
+     * succeeds is the whole set replaced, the pair put back to the origin with no snapshot, both
+     * diagnoses cleared and the state left {@code READY}; that last part cannot fail, so a restart
+     * never leaves half a substitution behind — new sessions next to an old publication, or the other
+     * way round. If the assembly or the check throws, the candidate is dropped, the site becomes
      * {@code FAILED}, the previous sessions stay as they were and are not used to advance again, and
-     * the last confirmed global tick and {@link #lastFailure()} are left exactly as they were, same
-     * instance included. What such a failure leaves is {@link #lastRestartFailure()}, and the original
-     * exception propagates unwrapped: a failed restart is not a failed advance, so it never produces a
-     * {@link DatacenterSiteCoordinationException}.
+     * the published tick, the published snapshot and {@link #lastFailure()} are left exactly as they
+     * were, same instances included. What such a failure leaves is {@link #lastRestartFailure()}, and
+     * the original exception propagates unwrapped: a failed restart is not a failed advance, so it
+     * never produces a {@link DatacenterSiteCoordinationException}.
      *
-     * <p><b>Not reentrant.</b> It cannot be called from inside a {@link #step()}, which is where an
-     * observer runs: rebuilding there would replace the sessions a traversal is walking. Such a call is
-     * rejected before anything is assembled, and the rejection travels out of the read like any other
-     * failure of that read, so the attempt fails the way MS04c describes.
+     * <p><b>Not reentrant, in either direction.</b> It cannot be called from inside a {@link #step()},
+     * which is where a workload observer runs: rebuilding there would replace the sessions a traversal
+     * is walking. And from inside a rebuild, where a {@link SitePublicationObserver} runs between the
+     * stages below, neither {@link #step()} nor another {@code restart()} may be started: the candidate
+     * is half-prepared and the old sessions are still in place, so a nested advance would move rooms
+     * this rebuild is about to drop and publish a tick the site never reached, and a nested rebuild
+     * would replace the sessions and the publication this one is still deciding about. Both are
+     * rejected before anything is touched — sessions, clocks, observers, state, diagnoses and guards
+     * alike — and a rejection is <b>not an attempt</b>: it records no diagnosis and releases no guard,
+     * which only the outermost call does, in its {@code finally}, whether it succeeds or fails.
      *
-     * @throws IllegalStateException if called while {@link #step()} is running
+     * <p>What the observer does with a rejection is its own business. Swallowing it and returning lets
+     * this rebuild finish normally; letting it escape fails this rebuild, and only this one, in the
+     * stage it was really in. Queries stay available throughout and keep answering with the publication
+     * that has not been replaced yet.
+     *
+     * <p>Both stages are announced to the {@link SitePublicationObserver} from inside the stage they
+     * belong to, which is how code inside the package can watch, or interrupt, a rebuild that reads no
+     * source and would otherwise be unobservable.
+     *
+     * @throws IllegalStateException if called while {@link #step()} is running, or from inside another
+     *         {@code restart()}; thrown before anything is assembled or replaced, and without
+     *         replacing a diagnosis or releasing the guard of the rebuild already in progress
      * @throws DatacenterConfigValidationException if the site no longer assembles, which would mean the
      *         definition it was built from had changed underneath
      * @throws DatacenterBuildException if a room cannot be built or assembled
@@ -376,35 +559,50 @@ final class DatacenterSiteCoordinator {
     void restart() {
         if (advancing)
             throw new IllegalStateException("the site cannot be restarted while it is advancing");
+        if (restarting)
+            throw new IllegalStateException("the site is already being restarted and cannot be restarted"
+                    + " again from inside that restart");
 
-        State previous = state;
-        SimulationTick origin = new SimulationTick(0L, Duration.ZERO, timeStep);
-        Map<RoomCode, RoomSimulationSession> candidate;
+        restarting = true;
         try {
-            candidate = sessionFactory.create(site, timeStep, seedPolicy);
-        } catch (RuntimeException exception) {
-            throw restartFailed(SiteRestartFailurePhase.ASSEMBLY, previous, exception);
-        }
-        try {
-            requireConsistentAssembly(site, candidate, origin);
-        } catch (RuntimeException exception) {
-            throw restartFailed(SiteRestartFailurePhase.VERIFICATION, previous, exception);
-        }
+            State previous = state;
+            SimulationTick origin = new SimulationTick(0L, Duration.ZERO, timeStep);
+            Map<RoomCode, RoomSimulationSession> candidate;
+            try {
+                publicationObserver.beforeRestartStage(SiteRestartFailurePhase.ASSEMBLY);
+                candidate = sessionFactory.create(site, timeStep, seedPolicy);
+            } catch (RuntimeException exception) {
+                throw restartFailed(SiteRestartFailurePhase.ASSEMBLY, previous, exception);
+            }
+            Publication restarted;
+            try {
+                publicationObserver.beforeRestartStage(SiteRestartFailurePhase.VERIFICATION);
+                requireConsistentAssembly(site, candidate, origin);
+                restarted = Publication.atOrigin(origin);
+            } catch (RuntimeException exception) {
+                throw restartFailed(SiteRestartFailurePhase.VERIFICATION, previous, exception);
+            }
 
-        // Nothing below can fail: the whole set is adopted at once and nothing of the old one is kept.
-        sessions = candidate;
-        lastCompletedTick = origin;
-        lastFailure = null;
-        lastRestartFailure = null;
-        state = State.READY;
+            // Nothing below can fail: the sessions and the publication are adopted together, each one
+            // already complete, so there is no point at which one of them has been replaced and not
+            // the other. Nothing of the old set or the old publication is kept.
+            sessions = candidate;
+            published = restarted;
+            lastFailure = null;
+            lastRestartFailure = null;
+            state = State.READY;
+        } finally {
+            restarting = false;
+        }
     }
 
     /**
      * Records a failed restart and hands back the original exception to throw.
      *
      * <p>It touches only what a failed restart owns: the state and the restart diagnosis. The sessions,
-     * the last confirmed global tick and the diagnosis of a failed advance are left untouched, so a
-     * site that was stopped by an advance keeps saying why.
+     * the published pair — tick and snapshot alike — and the diagnosis of a failed advance are left
+     * untouched, so a site that was stopped by an advance keeps saying why, and one that had published
+     * a step keeps publishing that very step.
      *
      * @param phase where the restart was
      * @param previous state the site was in when the restart was asked for
@@ -417,9 +615,48 @@ final class DatacenterSiteCoordinator {
             RuntimeException exception
     ) {
         state = State.FAILED;
-        lastRestartFailure = new SiteRestartFailure(phase, previous, lastCompletedTick,
-                exception.getClass(), Optional.ofNullable(exception.getMessage()));
+        lastRestartFailure = new SiteRestartFailure(phase, previous, published.tick(),
+                exception.getClass(), messageOf(exception));
         return exception;
+    }
+
+    /**
+     * Reads the message of a cause, once, without letting it hide itself.
+     *
+     * <p>Both diagnoses keep the message of the original exception, so both have to ask it for one, and
+     * {@link Throwable#getMessage()} is overridable: an exception is free to throw from it. That
+     * secondary failure would be raised in the middle of building a diagnosis — inside the {@code catch}
+     * of an advance, or inside the recording of a failed restart — and it would escape in place of the
+     * original, leaving the field that should hold the diagnosis unwritten and the site stopped with
+     * nothing to show, or with what a previous failure had left there. The cause that matters would be
+     * gone, replaced by the complaint of its own accessor.
+     *
+     * <p>So the one call that can misbehave is the one that is guarded, and nothing else: the
+     * {@code try} covers the read and only the read, never the computation of a diagnosis around it. A
+     * message that comes back is kept whole, {@code null} becomes an absent message, and a read that
+     * throws becomes an absent message too — the same answer, because in both cases the cause said
+     * nothing. <b>An absent message is not an absent diagnosis</b>: the type of the cause, the phase and
+     * everything else are recorded either way, and the original exception itself stays reachable, the
+     * advance through {@link DatacenterSiteCoordinationException#getCause()} and the restart because it
+     * propagates unwrapped.
+     *
+     * <p>What it does <b>not</b> do: it tries nothing else once the read failed, because
+     * {@link Throwable#toString()} and {@link Throwable#getLocalizedMessage()} go through the same
+     * overridable accessor and would fail the same way, and because parsing a text is not how this
+     * package learns anything. It catches {@link RuntimeException} alone, so an {@link Error} keeps
+     * propagating untouched. It leaves the cause exactly as it found it: nothing is suppressed onto it,
+     * and the secondary exception is neither stored, logged nor re-thrown — it is dropped, which is the
+     * only thing that keeps the original one visible.
+     *
+     * @param cause the original exception, read exactly once
+     * @return its message, or empty when it had none or could not produce one
+     */
+    private static Optional<String> messageOf(RuntimeException cause) {
+        try {
+            return Optional.ofNullable(cause.getMessage());
+        } catch (RuntimeException unreadable) {
+            return Optional.empty();
+        }
     }
 
     /**
@@ -452,9 +689,10 @@ final class DatacenterSiteCoordinator {
      *         attempt before any room is advanced
      */
     private SimulationTick nextTick() {
+        SimulationTick confirmed = published.tick();
         return new SimulationTick(
-                Math.incrementExact(lastCompletedTick.index()),
-                lastCompletedTick.elapsedTime().plus(timeStep),
+                Math.incrementExact(confirmed.index()),
+                confirmed.elapsedTime().plus(timeStep),
                 timeStep);
     }
 
@@ -471,7 +709,12 @@ final class DatacenterSiteCoordinator {
      * <p>The attempt follows the traversal as it happens: which room is being advanced, what was being
      * done to it, and how many rooms are already behind. A room joins the completed ones only after it
      * returned normally and both checks passed, so progress is never deduced afterwards by reading the
-     * clocks again.
+     * clocks again. Returning normally records one more thing: that the traversal reached its end with
+     * every room behind it, which is what a later failure must not be allowed to contradict.
+     *
+     * <p><b>Nothing is captured here.</b> Advancing and capturing are two separate traversals, and this
+     * one only advances: interleaving them would capture rooms of a step the site has not finished
+     * taking, and a failure of a later room would leave captures of a tick that never completed.
      *
      * @param target the tick every room is asked for
      * @param attempt tracking of this attempt, updated as the traversal advances
@@ -500,21 +743,107 @@ final class DatacenterSiteCoordinator {
             attempt.roomCompleted();
             index++;
         }
+        attempt.roomsAdvanced();
     }
 
     /**
-     * Confirms a tick the whole site completed.
+     * Builds the pair that would be published, without publishing any part of it.
      *
-     * <p>Reached only after every room returned normally and was verified. It publishes the new logical
-     * time of the site and moves {@code READY} to {@code ACTIVE}, or keeps {@code ACTIVE}.
+     * <p>Reached only once <b>every</b> room advanced and was verified, which is why capturing is a
+     * second traversal and not something interleaved with the first: a capture describes a completed
+     * local step, and until the last room returns there is no completed <em>site</em> step to describe.
      *
-     * @param tick the verified tick
+     * <p>Each entry is taken whole. The key and the session come from the same {@link Map.Entry}, so
+     * the identity a capture is filed under is the identity of the session that produced it, never a
+     * position, a guess or a second lookup; that the two agree is checked anyway, because a key holding
+     * a foreign session would file a room's step under another room's name and nothing downstream could
+     * tell. The live clock of the room is then required to still stand exactly on the target, all three
+     * components compared, and only then is {@link RoomSimulationSession#captureCurrentStep()} called,
+     * once per room. A code that is already in the map stops the attempt instead of overwriting what it
+     * holds.
+     *
+     * <p>Both stages are announced to the {@link SitePublicationObserver} just before they happen, with
+     * the attempt already standing in their phase, which is the only way code inside the package can
+     * watch or interrupt them: nothing is read from a source here, so a workload observer never runs.
+     *
+     * <p>The captures are assembled into a {@link DatacenterSiteSnapshot} exactly once, which validates
+     * the membership of every room, the common tick and the aggregate of the site, and refuses anything
+     * incoherent. Nothing of this reaches a field: the map is local, the candidate is returned, and an
+     * exception anywhere here leaves the published pair exactly as it was.
+     *
+     * @param target the tick every room was asked for and is expected to be standing on
+     * @param attempt tracking of this attempt, updated as the capture traversal advances
+     * @return the candidate pair, complete and verified
+     *
+     * @throws IllegalStateException if a key and its session disagree, if a room no longer stands on
+     *         {@code target}, if a room code repeats, or if the snapshot does not carry {@code target}
+     * @throws RuntimeException propagated unchanged from a failing capture or from the site snapshot
+     */
+    private Publication prepare(SimulationTick target, StepAttempt attempt) {
+        Map<RoomCode, DatacenterSimulationStepSnapshot> captures = new LinkedHashMap<>();
+        for (Map.Entry<RoomCode, RoomSimulationSession> entry : sessions.entrySet()) {
+            RoomCode code = entry.getKey();
+            RoomSimulationSession session = entry.getValue();
+            attempt.capturingRoom(code);
+            if (!code.equals(session.roomCode()))
+                throw new IllegalStateException("room '" + code.value() + "' holds the session of room '"
+                        + session.roomCode().value() + "' and cannot be captured under that code");
+            SimulationTick observed = session.currentTick();
+            if (!target.equals(observed)) {
+                attempt.disagreedOn(SiteStepFailurePhase.ROOM_CAPTURE, target, observed);
+                throw new IllegalStateException("room '" + code.value() + "' no longer stands on the"
+                        + " requested tick: expected " + target + ", found " + observed);
+            }
+            if (captures.containsKey(code))
+                throw new IllegalStateException("room '" + code.value() + "' was offered twice by the"
+                        + " owned sessions and would overwrite its own capture");
+            publicationObserver.beforeCapture(code, target);
+            captures.put(code, session.captureCurrentStep());
+        }
+
+        attempt.assemblingSnapshot();
+        publicationObserver.beforeAssembly(target);
+        DatacenterSiteSnapshot snapshot = DatacenterSiteSnapshot.of(site, target, captures);
+        if (!target.equals(snapshot.tick()))
+            throw new IllegalStateException("the site snapshot does not carry the requested tick:"
+                    + " expected " + target + ", found " + snapshot.tick());
+        return new Publication(target, snapshot);
+    }
+
+    /**
+     * Publishes a tick the whole site completed, together with its snapshot.
+     *
+     * <p>Reached only after every room returned normally and was verified, every capture was taken and
+     * the candidate was built and validated. <b>Nothing here can fail and nothing here calls out</b>:
+     * two field writes, both on values that already exist, which is what makes the new pair appear to a
+     * reader all at once. It moves {@code READY} to {@code ACTIVE}, or keeps {@code ACTIVE}.
+     *
+     * @param candidate the verified pair of tick and snapshot
      * @return the confirmed tick
      */
-    private SimulationTick confirm(SimulationTick tick) {
-        lastCompletedTick = tick;
+    private SimulationTick confirm(Publication candidate) {
+        published = candidate;
         state = State.ACTIVE;
-        return lastCompletedTick;
+        return published.tick();
+    }
+
+    /**
+     * The confirmed tick of a site and the snapshot of that step, as one immutable value.
+     *
+     * <p>Two things are true of every instance: the tick is the one the site last confirmed, and the
+     * snapshot, when there is one, describes that very tick. Pairing them in one value is what lets a
+     * confirmation be a single write, so the two can never be seen out of step with each other.
+     *
+     * @param tick the confirmed global tick, the origin included
+     * @param snapshot the snapshot of that tick, or {@code null} at the origin, where no step ran and a
+     *        snapshot would describe nothing
+     */
+    private record Publication(SimulationTick tick, DatacenterSiteSnapshot snapshot) {
+
+        /** The publication of a site that has taken no step: a tick of origin and nothing to show. */
+        static Publication atOrigin(SimulationTick origin) {
+            return new Publication(origin, null);
+        }
     }
 
     /**
@@ -622,8 +951,9 @@ final class DatacenterSiteCoordinator {
      *
      * <p>One instance belongs to one attempt and is read only if that attempt fails. It follows the
      * <b>point of execution</b>, which is what decides the phase: nothing is inferred from the text or
-     * the type of what was thrown. A successful tick costs it four field writes per room and allocates
-     * no list, because the progress is kept as a count and turned into lists only when diagnosing.
+     * the type of what was thrown. A successful tick costs it a handful of field writes per room and
+     * allocates no list, because the progress is kept as a count and a flag and turned into lists only
+     * when diagnosing.
      *
      * <p>It holds no session, model, clock or exception: a room code and ticks, all immutable.
      */
@@ -635,6 +965,16 @@ final class DatacenterSiteCoordinator {
         private SimulationTick expected;
         private SimulationTick observed;
         private int completed;
+
+        /**
+         * Whether the advancing traversal finished, every room included.
+         *
+         * <p>Set at the one point of execution where it becomes true, never deduced afterwards from a
+         * count against a size. From there on the completed rooms are all of them and none is pending,
+         * whatever a capture or the assembly of the snapshot does next: a room that advanced advanced,
+         * and a later failure does not take that away from it.
+         */
+        private boolean everyRoomAdvanced;
 
         /** Records the computed target and moves on to checking that the rooms are ready for it. */
         SimulationTick targetComputed(SimulationTick computed) {
@@ -670,14 +1010,44 @@ final class DatacenterSiteCoordinator {
             this.room = null;
         }
 
+        /** Records that the advancing traversal is over, with every declared room behind it. */
+        void roomsAdvanced() {
+            this.everyRoomAdvanced = true;
+        }
+
+        /** Records that this room is now being captured, with the whole site already advanced. */
+        void capturingRoom(RoomCode code) {
+            this.phase = SiteStepFailurePhase.ROOM_CAPTURE;
+            this.room = code;
+        }
+
+        /** Records that the captures are now being assembled, which is about the site, not a room. */
+        void assemblingSnapshot() {
+            this.phase = SiteStepFailurePhase.SITE_SNAPSHOT_ASSEMBLY;
+            this.room = null;
+        }
+
         /**
          * Turns the tracking into the immutable diagnosis of this attempt.
          *
-         * <p>The room lists are sliced from the declared order by the count of completed rooms, never
-         * by reading the clocks again, which after a failure would describe a site that has already
-         * moved. In the two phases where no room ran, every room is pending; in the room-scoped ones
-         * the failing room belongs to neither list. The arithmetic that failed is not repeated: the
-         * target is reported only if it had been computed.
+         * <p>The room lists are sliced from the declared order by the progress this attempt recorded,
+         * never by reading the clocks again, which after a failure would describe a site that has
+         * already moved. There are three situations, and each one is decided by what the attempt knows
+         * rather than by arithmetic that could run off the end of the list:
+         * <ul>
+         *   <li>before any room ran, every room is pending and none completed — the room this failure
+         *       may name included, because it identifies a discrepancy, not a room that failed to run;</li>
+         *   <li>during the advancing traversal, the rooms before the current one completed, the ones
+         *       after it are pending, and the current one belongs to neither;</li>
+         *   <li>once the traversal finished, which is where capturing and assembling happen, every room
+         *       completed and none is pending. A capture that throws does not undo the advance of its
+         *       own room, so that room stays among the completed ones <b>and</b> is still named, and a
+         *       failure of the site as a whole names no room at all.</li>
+         * </ul>
+         *
+         * <p>The arithmetic that failed is not repeated: the target is reported only if it had been
+         * computed, and the message of the cause is read through {@link #messageOf(RuntimeException)},
+         * the one call here that runs code the coordinator does not own.
          *
          * @param lastCompletedTick last confirmed global tick, left untouched by the failure
          * @param declared room codes in declaration order
@@ -686,17 +1056,25 @@ final class DatacenterSiteCoordinator {
          */
         SiteStepFailure diagnose(SimulationTick lastCompletedTick, List<RoomCode> declared,
                 RuntimeException cause) {
-            boolean roomScoped = phase != SiteStepFailurePhase.TARGET_PREPARATION
-                    && phase != SiteStepFailurePhase.ROOM_READINESS_CHECK;
-            List<RoomCode> completedRooms = roomScoped ? declared.subList(0, completed) : List.of();
-            List<RoomCode> pendingRooms = roomScoped
-                    ? declared.subList(completed + 1, declared.size())
-                    : declared;
+            boolean beforeAnyRoomRan = phase == SiteStepFailurePhase.TARGET_PREPARATION
+                    || phase == SiteStepFailurePhase.ROOM_READINESS_CHECK;
+            List<RoomCode> completedRooms;
+            List<RoomCode> pendingRooms;
+            if (beforeAnyRoomRan) {
+                completedRooms = List.of();
+                pendingRooms = declared;
+            } else if (everyRoomAdvanced) {
+                completedRooms = declared;
+                pendingRooms = List.of();
+            } else {
+                completedRooms = declared.subList(0, completed);
+                pendingRooms = declared.subList(completed + 1, declared.size());
+            }
             return new SiteStepFailure(phase, lastCompletedTick,
                     Optional.ofNullable(target), Optional.ofNullable(room),
                     completedRooms, pendingRooms,
                     Optional.ofNullable(expected), Optional.ofNullable(observed),
-                    cause.getClass(), Optional.ofNullable(cause.getMessage()));
+                    cause.getClass(), messageOf(cause));
         }
     }
 }
