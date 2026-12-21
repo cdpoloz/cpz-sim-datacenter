@@ -21,6 +21,12 @@ import java.util.Optional;
  * an empty code. A cause whose message is {@code null} reports an empty message, which is not the same
  * as an empty string.
  *
+ * <h2>Advancing, capturing, publishing</h2>
+ * <p>Three different things, and the record keeps them apart. {@link #completedRooms()} is about the
+ * <b>advancing</b> traversal alone; {@link #capturedRooms()} is about the <b>capturing</b> one, which
+ * only starts once the first finished. Neither is a publication: a diagnosis exists because the attempt
+ * failed, so nothing it describes ever reached a reader of the site.
+ *
  * <h2>What it does not hold</h2>
  * <p>No {@link Throwable}: its stack trace and suppressed list are mutable, so only the type and the
  * message of the cause are kept here. The original exception stays reachable through
@@ -78,6 +84,51 @@ record SiteStepFailure(
     }
 
     /**
+     * Returns the rooms whose capture was already taken when the attempt failed, in declaration order.
+     *
+     * <p><b>Captures obtained, never a publication.</b> These rooms handed over the capture of the step
+     * they had just completed, and that is all: the attempt failed, so no capture of this tick, partial
+     * map or candidate snapshot was ever published, and a reader of the site still sees the previous
+     * pair. This answers how far the second traversal got, not what anybody can observe.
+     *
+     * <p>Capturing starts only once <b>every</b> room advanced, so the five phases before
+     * {@link SiteStepFailurePhase#ROOM_CAPTURE} report none, however many rooms advanced in them: a room
+     * that advanced has not been captured. From there the progress is read off the components this
+     * record already holds, because in both publication phases {@link #completedRooms()} is the whole
+     * site in declaration order:
+     * <ul>
+     *   <li>{@link SiteStepFailurePhase#ROOM_CAPTURE} reports the rooms <b>before</b> the one it names.
+     *       The named room is the one the traversal was on, whichever of the three things that entry
+     *       does failed — the identity check, the clock check or the capture itself — so its capture was
+     *       not obtained and it is left out. Failing on the first room reports none; failing on the last
+     *       reports every other one;</li>
+     *   <li>{@link SiteStepFailurePhase#SITE_SNAPSHOT_ASSEMBLY} reports every room, because by then the
+     *       traversal finished. A candidate the site refuses does not take those captures back.</li>
+     * </ul>
+     *
+     * <p>It is derived on each call and never cached, so it holds nothing and cannot drift from the
+     * components. A diagnosis that names a room {@link SiteStepFailurePhase#ROOM_CAPTURE} never reached
+     * is not one a coordinator produces; were one assembled by hand, this reports no captures rather
+     * than throwing, because it is read while a failure is being described and must not eclipse a cause.
+     *
+     * @return an unmodifiable list of the rooms already captured, empty when none was
+     */
+    List<RoomCode> capturedRooms() {
+        return switch (phase) {
+            case TARGET_PREPARATION, ROOM_READINESS_CHECK, ROOM_EXECUTION, RETURNED_TICK_CHECK,
+                    ROOM_CLOCK_CHECK -> List.of();
+            case ROOM_CAPTURE -> capturedBeforeTheNamedRoom();
+            case SITE_SNAPSHOT_ASSEMBLY -> completedRooms;
+        };
+    }
+
+    /** The prefix of the advanced rooms that precedes the room the capture traversal stopped on. */
+    private List<RoomCode> capturedBeforeTheNamedRoom() {
+        int stoppedAt = room.map(completedRooms::indexOf).orElse(-1);
+        return stoppedAt < 0 ? List.of() : List.copyOf(completedRooms.subList(0, stoppedAt));
+    }
+
+    /**
      * Returns a one-line description for a person reading a log or a stack trace.
      *
      * <p>It is a <b>rendering</b> of the components, not the contract: code reads the components. Only
@@ -94,6 +145,9 @@ record SiteStepFailure(
         observedTick.ifPresent(tick -> text.append(", found ").append(tick));
         text.append(", completed ").append(codes(completedRooms));
         text.append(", pending ").append(codes(pendingRooms));
+        if (phase == SiteStepFailurePhase.ROOM_CAPTURE
+                || phase == SiteStepFailurePhase.SITE_SNAPSHOT_ASSEMBLY)
+            text.append(", captured ").append(codes(capturedRooms()));
         text.append("; caused by ").append(causeType.getName());
         causeMessage.ifPresent(message -> text.append(": ").append(message));
         return text.toString();

@@ -9,7 +9,13 @@ package com.cpz.sim.datacenter.factory;
  *
  * <p>The order below is the order an attempt goes through them. The three advancing phases repeat once
  * per room, and so does {@link #ROOM_CAPTURE}, which runs its own traversal after every room advanced.
- * The last phase is the only global one: it names no room because it is about the site as a whole.
+ * Two of them name no room, for opposite reasons: {@link #TARGET_PREPARATION} because no room has been
+ * reached yet, and {@link #SITE_SNAPSHOT_ASSEMBLY} because it is about the site as a whole. The other
+ * five are reached with one room in hand, and the one they name is the room they were on.
+ *
+ * <p>Where the phase falls also says what the attempt had captured, which
+ * {@link SiteStepFailure#capturedRooms()} reports: nothing at all in the five phases before
+ * {@link #ROOM_CAPTURE}, because capturing starts only after every room advanced.
  *
  * @author CPZ
  */
@@ -48,6 +54,10 @@ enum SiteStepFailurePhase {
      * still stands on the target, and asking it for its capture. The room it names is the one being
      * captured, and because the advancing traversal finished before this phase begins, every room is a
      * completed one and none is pending — the failing capture included.
+     *
+     * <p>Advancing is not capturing, though: the room this phase names is where the capture traversal
+     * stopped, so whichever of those three things failed, its capture was not obtained and it is the
+     * one room past the end of {@link SiteStepFailure#capturedRooms()}.
      */
     ROOM_CAPTURE,
 
@@ -56,7 +66,8 @@ enum SiteStepFailurePhase {
      *
      * <p>This is a failure of the <b>site</b>, not of a room: by now every room advanced and every
      * capture was taken, and what failed is the candidate as a whole. No room is named, because naming
-     * one would attribute to it a failure that belongs to the set, and every room counts as completed.
+     * one would attribute to it a failure that belongs to the set, and every room counts as completed
+     * and as captured: a candidate the site refuses does not take those captures back.
      */
     SITE_SNAPSHOT_ASSEMBLY
 }

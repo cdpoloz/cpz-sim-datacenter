@@ -290,6 +290,8 @@ class DatacenterSiteCoordinatorPublicationFailureTest {
         assertEquals(List.of(ROOM_Z, ROOM_M, ROOM_A), failure.completedRooms(),
                 "every room advanced, the one whose capture failed included");
         assertEquals(List.of(), failure.pendingRooms());
+        assertEquals(List.of(ROOM_Z), failure.capturedRooms(),
+                "two captures were announced above, but the one that threw is not a capture");
         assertEquals(Optional.of(tickAt(1)), failure.targetTick());
         assertEquals(tickAt(0), failure.lastCompletedTick());
         assertEquals(IllegalStateException.class, failure.causeType());
@@ -319,6 +321,8 @@ class DatacenterSiteCoordinatorPublicationFailureTest {
         assertEquals(Optional.of(ROOM_M), failure.room());
         assertEquals(List.of(ROOM_Z, ROOM_M, ROOM_A), failure.completedRooms());
         assertEquals(List.of(), failure.pendingRooms());
+        assertEquals(List.of(ROOM_Z), failure.capturedRooms(),
+                "the captures of tick 1 belong to tick 1; this attempt obtained one");
         assertEquals(Optional.of(tickAt(2)), failure.targetTick());
         assertEquals(tickAt(1), failure.lastCompletedTick(), "the tick the previous attempt confirmed");
         assertEquals(List.of("capture:ROOM-Z@1", "capture:ROOM-M@1", "capture:ROOM-A@1", "assembly@1",
@@ -349,6 +353,8 @@ class DatacenterSiteCoordinatorPublicationFailureTest {
                 "a failure of the site as a whole invents no failing room");
         assertEquals(List.of(ROOM_Z, ROOM_M, ROOM_A), failure.completedRooms());
         assertEquals(List.of(), failure.pendingRooms());
+        assertEquals(List.of(ROOM_Z, ROOM_M, ROOM_A), failure.capturedRooms(),
+                "the three captures were obtained; what the site refused is the candidate they formed");
         assertEquals(Optional.of(tickAt(1)), failure.targetTick());
         assertEquals(tickAt(0), failure.lastCompletedTick());
         assertTrue(failure.describe().contains("SITE_SNAPSHOT_ASSEMBLY"), failure.describe());

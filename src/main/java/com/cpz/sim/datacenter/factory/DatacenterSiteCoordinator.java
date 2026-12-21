@@ -616,8 +616,47 @@ final class DatacenterSiteCoordinator {
     ) {
         state = State.FAILED;
         lastRestartFailure = new SiteRestartFailure(phase, previous, published.tick(),
-                exception.getClass(), Optional.ofNullable(exception.getMessage()));
+                exception.getClass(), messageOf(exception));
         return exception;
+    }
+
+    /**
+     * Reads the message of a cause, once, without letting it hide itself.
+     *
+     * <p>Both diagnoses keep the message of the original exception, so both have to ask it for one, and
+     * {@link Throwable#getMessage()} is overridable: an exception is free to throw from it. That
+     * secondary failure would be raised in the middle of building a diagnosis — inside the {@code catch}
+     * of an advance, or inside the recording of a failed restart — and it would escape in place of the
+     * original, leaving the field that should hold the diagnosis unwritten and the site stopped with
+     * nothing to show, or with what a previous failure had left there. The cause that matters would be
+     * gone, replaced by the complaint of its own accessor.
+     *
+     * <p>So the one call that can misbehave is the one that is guarded, and nothing else: the
+     * {@code try} covers the read and only the read, never the computation of a diagnosis around it. A
+     * message that comes back is kept whole, {@code null} becomes an absent message, and a read that
+     * throws becomes an absent message too — the same answer, because in both cases the cause said
+     * nothing. <b>An absent message is not an absent diagnosis</b>: the type of the cause, the phase and
+     * everything else are recorded either way, and the original exception itself stays reachable, the
+     * advance through {@link DatacenterSiteCoordinationException#getCause()} and the restart because it
+     * propagates unwrapped.
+     *
+     * <p>What it does <b>not</b> do: it tries nothing else once the read failed, because
+     * {@link Throwable#toString()} and {@link Throwable#getLocalizedMessage()} go through the same
+     * overridable accessor and would fail the same way, and because parsing a text is not how this
+     * package learns anything. It catches {@link RuntimeException} alone, so an {@link Error} keeps
+     * propagating untouched. It leaves the cause exactly as it found it: nothing is suppressed onto it,
+     * and the secondary exception is neither stored, logged nor re-thrown — it is dropped, which is the
+     * only thing that keeps the original one visible.
+     *
+     * @param cause the original exception, read exactly once
+     * @return its message, or empty when it had none or could not produce one
+     */
+    private static Optional<String> messageOf(RuntimeException cause) {
+        try {
+            return Optional.ofNullable(cause.getMessage());
+        } catch (RuntimeException unreadable) {
+            return Optional.empty();
+        }
     }
 
     /**
@@ -1007,7 +1046,8 @@ final class DatacenterSiteCoordinator {
          * </ul>
          *
          * <p>The arithmetic that failed is not repeated: the target is reported only if it had been
-         * computed.
+         * computed, and the message of the cause is read through {@link #messageOf(RuntimeException)},
+         * the one call here that runs code the coordinator does not own.
          *
          * @param lastCompletedTick last confirmed global tick, left untouched by the failure
          * @param declared room codes in declaration order
@@ -1034,7 +1074,7 @@ final class DatacenterSiteCoordinator {
                     Optional.ofNullable(target), Optional.ofNullable(room),
                     completedRooms, pendingRooms,
                     Optional.ofNullable(expected), Optional.ofNullable(observed),
-                    cause.getClass(), Optional.ofNullable(cause.getMessage()));
+                    cause.getClass(), messageOf(cause));
         }
     }
 }

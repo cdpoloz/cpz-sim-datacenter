@@ -499,6 +499,8 @@ class DatacenterSiteCoordinatorIntegrationTest {
         assertEquals(Optional.empty(), failure.room(), "no room is involved");
         assertEquals(List.of(), failure.completedRooms());
         assertEquals(codes, failure.pendingRooms(), "every room is still pending");
+        assertEquals(List.of(), failure.capturedRooms(),
+                "capturing never started, so no capture is implied by the absent target either");
         assertEquals(tickAt(1, step), failure.lastCompletedTick());
 
         assertEquals(DatacenterSiteCoordinator.State.FAILED, coordinator.state());

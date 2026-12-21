@@ -213,6 +213,8 @@ class DatacenterSiteCoordinatorDiagnosisTest {
         assertEquals(List.of(z, m, ROOM_A), failure.completedRooms(),
                 "every room advanced, the one whose capture failed included");
         assertEquals(List.of(), failure.pendingRooms(), "nothing was left pending behind the last room");
+        assertEquals(List.of(z, m), failure.capturedRooms(),
+                "the two rooms before it were captured; the one that failed was not");
         assertEquals(Optional.of(tickAt(1)), failure.targetTick());
         assertEquals(tickAt(0), failure.lastCompletedTick(), "the origin is untouched");
         assertEquals(IllegalStateException.class, failure.causeType());
@@ -297,6 +299,8 @@ class DatacenterSiteCoordinatorDiagnosisTest {
         assertEquals(Optional.of(ROOM_B), failure.room());
         assertEquals(List.of(ROOM_A), failure.completedRooms());
         assertEquals(List.of(ROOM_C), failure.pendingRooms());
+        assertEquals(List.of(), failure.capturedRooms(),
+                "ROOM-A advanced, but capturing only starts once every room has");
         assertEquals(Optional.empty(), failure.expectedTick(), "no temporal disagreement was involved");
         assertEquals(Optional.empty(), failure.observedTick());
         assertEquals(IllegalStateException.class, failure.causeType());
