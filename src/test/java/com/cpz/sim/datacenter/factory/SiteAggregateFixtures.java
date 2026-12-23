@@ -154,6 +154,9 @@ final class SiteAggregateFixtures {
         private double onlineTemperatureCelsius = Double.NaN;
         private double onlineUtilization = Double.NaN;
         private double ambientCelsius = AMBIENT_CELSIUS;
+        private double roomAirCelsius = Double.NaN;
+        private final Map<String, ServerGroupOperationalSnapshot> declaredGroups =
+                new LinkedHashMap<>();
         private boolean mirrorIntoColumnAndGroup = false;
 
         private RoomStep() {
@@ -270,6 +273,19 @@ final class SiteAggregateFixtures {
         }
 
         /**
+         * Gives the solved room air a reading of its own, apart from the configured ambient one.
+         *
+         * <p>Left unset, the two agree, which is what every caller before MS06b assumed.
+         *
+         * @param celsius what the room air model solved
+         * @return this builder
+         */
+        RoomStep roomAir(double celsius) {
+            this.roomAirCelsius = celsius;
+            return this;
+        }
+
+        /**
          * Also publishes the same servers as a column and as a server group.
          *
          * <p>Columns and groups are other views of the very same racks, so a site total that added
@@ -277,6 +293,35 @@ final class SiteAggregateFixtures {
          */
         RoomStep alsoAsColumnAndGroup() {
             this.mirrorIntoColumnAndGroup = true;
+            return this;
+        }
+
+        /**
+         * Publishes one server group of the capture, with figures of its own.
+         *
+         * <p>Groups added this way replace the single mirrored group entirely, and they are
+         * published in the order they are added, which is how a test can tell declared order from
+         * alphabetical order.
+         *
+         * @param code                            the group's code
+         * @param installed                       servers it holds
+         * @param online                          servers of those that are online
+         * @param averageOnlineTemperatureCelsius mean over the online ones, ignored when none are
+         * @param maximumTemperatureCelsius       max over the installed ones, ignored when none are
+         * @param currentPowerWatts               power it draws
+         * @return this builder
+         */
+        RoomStep group(String code, int installed, int online,
+                double averageOnlineTemperatureCelsius, double maximumTemperatureCelsius,
+                double currentPowerWatts) {
+            declaredGroups.put(code, new ServerGroupOperationalSnapshot(
+                    code, installed, online, 0.0, currentPowerWatts, currentPowerWatts,
+                    online == 0 ? Double.NaN : averageOnlineTemperatureCelsius,
+                    online == 0 ? Double.NaN : 0.5,
+                    installed == 0 ? Double.NaN : maximumTemperatureCelsius,
+                    installed == 0
+                            ? Optional.empty()
+                            : Optional.of(new ServerLocation("C01", RACK_CODE, "S01"))));
             return this;
         }
 
@@ -292,7 +337,8 @@ final class SiteAggregateFixtures {
                     ? Optional.of(rackCoolingCapture())
                     : Optional.empty();
             Optional<RoomAirTemperatureSnapshot> roomAir = hasCaptures
-                    ? Optional.of(new RoomAirTemperatureSnapshot(tickIndex, elapsedSeconds, ambientCelsius))
+                    ? Optional.of(new RoomAirTemperatureSnapshot(tickIndex, elapsedSeconds,
+                            Double.isNaN(roomAirCelsius) ? ambientCelsius : roomAirCelsius))
                     : Optional.empty();
             Optional<FacilityEnergySnapshot> ledger = Double.isNaN(roomCoolingEnergyWh)
                     ? Optional.empty()
@@ -371,6 +417,7 @@ final class SiteAggregateFixtures {
 
         /** The same servers seen as a server group, when the test asks for that third view. */
         private Map<String, ServerGroupOperationalSnapshot> serverGroups(boolean hasRackCapture) {
+            if (!declaredGroups.isEmpty()) return Map.copyOf(declaredGroups);
             if (!mirrorIntoColumnAndGroup || (!hasRackCapture && installedServerCount == 0)) return Map.of();
             return Map.of("HA01", new ServerGroupOperationalSnapshot(
                     "HA01",

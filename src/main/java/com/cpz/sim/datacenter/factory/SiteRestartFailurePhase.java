@@ -16,5 +16,20 @@ enum SiteRestartFailurePhase {
     ASSEMBLY,
 
     /** Checking the candidate against the site declaration and against the origin of logical time. */
-    VERIFICATION
+    VERIFICATION,
+
+    /**
+     * A new, empty history for the new run was being opened, after the sessions had been assembled
+     * and verified and before anything was replaced. The previous sessions, the previous
+     * publication and the previous history are all still in place.
+     */
+    HISTORY_PREPARATION,
+
+    /**
+     * The durable archive of the previous run was being drained and closed, and the one of the new
+     * run opened, after the sessions and the history were ready and before anything was replaced.
+     * A failure here leaves the previous sessions, publication, history and archive in place,
+     * pending publications included.
+     */
+    ARCHIVE_PREPARATION
 }

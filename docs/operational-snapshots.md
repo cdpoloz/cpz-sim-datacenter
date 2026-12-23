@@ -137,6 +137,11 @@ List<HotAisleTemperatureSample> series =
         hotAisleHistory.history().samples("HA02");
 ```
 
+This history is keyed by the bare aisle code and the bare tick index, which is enough
+for one room and not for a site, where two rooms may both declare `HA01` and advance the
+same tick. A multi-room site keeps its own series, keyed by the pair, and leaves this one
+exactly as it is: see [Multi-room site history](site-history.md).
+
 `samples(code)` returns an immutable list in ascending tick order and returns an
 empty list for an unknown aisle or one with no samples. The history remains in
 memory for the lifetime of the simulation instance and is not long-term
