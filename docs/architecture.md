@@ -28,9 +28,10 @@ backend.
 - `com.cpz.sim.datacenter.snapshot`: snapshot DTOs and providers.
 - `com.cpz.sim.datacenter.example`: runnable demos.
 
-The multi-room site, its coordinator and the history it keeps of itself also live in
-`com.cpz.sim.datacenter.factory`, package-private and outside the published API. See
-[Multi-room site history](site-history.md).
+The multi-room site, its coordinator, the history it keeps of itself and the targeted operations
+that intervene in one of its rooms also live in `com.cpz.sim.datacenter.factory`, package-private
+and outside the published API. See [Multi-room site history](site-history.md) and
+[Targeted operations on a multi-room site](site-operations.md).
 
 ## Domain Model
 

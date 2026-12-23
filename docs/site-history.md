@@ -347,4 +347,6 @@ machine the simulation runs on.
 - [Operational snapshots](operational-snapshots.md) - server groups, the hot-aisle history and the
   rack cooling captures this history projects.
 - [Energy Snapshot](energy-snapshot.md) - what the energy figures mean.
+- [Targeted operations on a multi-room site](site-operations.md) - how one entity of one room is
+  intervened in between two ticks, and how that becomes visible here.
 - [JSON Configuration](configuration.md#multi-room-sites) - how a site is declared.
