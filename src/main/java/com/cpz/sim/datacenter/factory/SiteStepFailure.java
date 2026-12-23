@@ -102,8 +102,13 @@ record SiteStepFailure(
      *       does failed — the identity check, the clock check or the capture itself — so its capture was
      *       not obtained and it is left out. Failing on the first room reports none; failing on the last
      *       reports every other one;</li>
-     *   <li>{@link SiteStepFailurePhase#SITE_SNAPSHOT_ASSEMBLY} reports every room, because by then the
-     *       traversal finished. A candidate the site refuses does not take those captures back.</li>
+     *   <li>{@link SiteStepFailurePhase#SITE_SNAPSHOT_ASSEMBLY},
+     *       {@link SiteStepFailurePhase#HISTORY_RECORD} and
+     *       {@link SiteStepFailurePhase#ARCHIVE_RESERVATION} report every room, because by then the
+     *       traversal finished. A candidate the site refuses does not take those captures back, and
+     *       neither does a history that would not accept it nor an archive with no room for it;</li>
+     *   <li>{@link SiteStepFailurePhase#ARCHIVE_BARRIER} reports none: it stops the attempt before
+     *       any room runs.</li>
      * </ul>
      *
      * <p>It is derived on each call and never cached, so it holds nothing and cannot drift from the
@@ -118,7 +123,8 @@ record SiteStepFailure(
             case TARGET_PREPARATION, ROOM_READINESS_CHECK, ROOM_EXECUTION, RETURNED_TICK_CHECK,
                     ROOM_CLOCK_CHECK -> List.of();
             case ROOM_CAPTURE -> capturedBeforeTheNamedRoom();
-            case SITE_SNAPSHOT_ASSEMBLY -> completedRooms;
+            case ARCHIVE_BARRIER -> List.of();
+            case SITE_SNAPSHOT_ASSEMBLY, HISTORY_RECORD, ARCHIVE_RESERVATION -> completedRooms;
         };
     }
 

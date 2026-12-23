@@ -69,5 +69,26 @@ enum SiteStepFailurePhase {
      * one would attribute to it a failure that belongs to the set, and every room counts as completed
      * and as captured: a candidate the site refuses does not take those captures back.
      */
-    SITE_SNAPSHOT_ASSEMBLY
+    SITE_SNAPSHOT_ASSEMBLY,
+
+    /**
+     * The candidate was being written into the site's own history, after it had been assembled and
+     * validated and before the tick was confirmed. Every room advanced and every room was captured;
+     * nothing was published and nothing entered the history.
+     */
+    HISTORY_RECORD,
+
+    /**
+     * The attempt stopped before any room ran, because the durable archive had a failure nobody
+     * had resolved. Nothing advanced, nothing was captured and nothing was published: the site
+     * refuses to run further ahead of a disk it already knows it cannot write.
+     */
+    ARCHIVE_BARRIER,
+
+    /**
+     * Room in the durable archive was being taken for the candidate, which is the last thing that
+     * can fail before a tick is confirmed. Every room advanced and every room was captured;
+     * nothing was published, nothing entered the history and nothing was queued.
+     */
+    ARCHIVE_RESERVATION
 }

@@ -68,6 +68,15 @@ interface SitePublicationObserver {
     }
 
     /**
+     * Called once the candidate exists and before it is offered to the site's own history, which is
+     * the last thing that can fail before the tick is confirmed.
+     *
+     * @param tick the tick being prepared
+     */
+    default void beforeHistoryRecord(SimulationTick tick) {
+    }
+
+    /**
      * Reports that a rebuild is about to enter one of its two stages.
      *
      * <p>It is called from inside the stage it announces, so throwing from here fails the rebuild in
@@ -77,6 +86,15 @@ interface SitePublicationObserver {
      *
      * @param stage the stage the rebuild is entering
      */
+    /**
+     * Called once the history has taken the candidate and before room is taken in the durable
+     * archive, which is the last thing that can fail before the tick is confirmed.
+     *
+     * @param tick the tick being prepared
+     */
+    default void beforeArchiveReservation(SimulationTick tick) {
+    }
+
     default void beforeRestartStage(SiteRestartFailurePhase stage) {
     }
 }

@@ -25,7 +25,8 @@ import java.util.Optional;
  *
  * <h2>Construction, advance and restart</h2>
  * <p>Construction ends with the site ready at the origin of its logical time and with every room
- * standing still: nothing is advanced, no sample is read, no capture is taken and no history recorded.
+ * standing still: nothing is advanced, no sample is read, no capture is taken and the site's own
+ * history is open and empty.
  * From there, {@link #step()} advances the whole site exactly one tick, and it is the only way the site
  * moves. {@link #restart()} takes it back to that origin by <b>rebuilding</b> every session from the
  * original definition, the step and the policy, which are kept as received: no file is read again, no
@@ -51,9 +52,13 @@ import java.util.Optional;
  * one, or neither moves. Reading is pure: {@link #lastSnapshot()} hands back what was published and
  * builds, captures, aggregates and advances nothing, so consulting a site never costs it a sample.
  *
- * <p>Only the last publication is retained. Earlier snapshots are not kept here and are not reachable
- * from here; a caller that wants a history keeps the values {@link #lastSnapshot()} handed it, which go
- * on describing their own step however far the site runs afterwards, and survive a {@link #restart()}.
+ * <p>{@link #lastSnapshot()} retains only the last publication, and that has not changed. What has is
+ * that the site now keeps a history of its own beside it, bounded by a {@link SiteHistoryPolicy} and
+ * read through {@link #history()}: whole publications for the recent ticks and reduced points - site,
+ * rooms and aisles - for far longer. The history is <b>owned</b>, not shared: nothing outside this
+ * object records into it, and a successful {@link #restart()} replaces it with an empty one belonging
+ * to a new run. A caller may still keep the values {@link #lastSnapshot()} hands it, which go on
+ * describing their own step however far the site runs afterwards, and survive a {@link #restart()}.
  *
  * <h2>Global time and the meaning of tick zero</h2>
  * <p>{@link #lastCompletedTick()} is the logical time of the <em>site</em>: the last global advance that
@@ -112,13 +117,14 @@ import java.util.Optional;
  * {@link SiteRestartFailure} instead, so the two diagnoses never overwrite each other.
  *
  * <h2>Limits of this phase</h2>
- * <p>The observable guarantee is the state, the confirmed tick, the published snapshot of that tick and
- * the two diagnoses, and nothing else. Recovering one room on its own, a history of past publications,
- * targeted operations and replay are not part of it. This class stays internal to the package.
+ * <p>The observable guarantee is the state, the confirmed tick, the published snapshot of that tick,
+ * the two diagnoses and the history of the current run, and nothing else. Recovering one room on its
+ * own, targeted operations and replay are not part of it, and neither is any history of a run that a
+ * restart has already replaced. This class stays internal to the package.
  *
  * @author CPZ
  */
-final class DatacenterSiteCoordinator {
+final class DatacenterSiteCoordinator implements AutoCloseable {
 
     /**
      * Lifecycle of a site.
@@ -163,11 +169,37 @@ final class DatacenterSiteCoordinator {
      */
     private final SitePublicationObserver publicationObserver;
 
+    /** How much of its own past the site keeps; fixed for the object and carried across restarts. */
+    private final SiteHistoryPolicy historyPolicy;
+
+    /** Whether, and where, the site writes a durable copy; fixed for the object. */
+    private final SiteArchivePolicy archivePolicy;
+
     /**
      * The owned sessions, in declaration order and keyed by room code; never exposed. Replaced as a
      * whole by a successful restart, and never mutated entry by entry.
      */
     private Map<RoomCode, RoomSimulationSession> sessions;
+
+    /**
+     * The history of the current run, owned outright: nothing else records into it, clears it or
+     * replaces it, and {@link #history()} hands out a reading view rather than the store itself.
+     * Replaced as a whole, with a new run identity, by a successful restart.
+     */
+    private SiteHistoryStore history;
+
+    /** The names of the current run, shared by its history and its archive. */
+    private SiteSeriesIdentity identity;
+
+    /**
+     * The durable half of the current run, owned outright: one background thread and one bounded
+     * queue, or nothing at all when the archive is off. Replaced as a whole, after the previous
+     * one has been drained, by a successful restart.
+     */
+    private SiteDurableArchive archive;
+
+    /** Set by {@link #close()}, which is not a state of the site and adds none. */
+    private boolean closed;
 
     /**
      * The confirmed tick and the snapshot of that very step, as one value.
@@ -244,7 +276,88 @@ final class DatacenterSiteCoordinator {
      *         would mean the assembly stage broke its own contract
      */
     DatacenterSiteCoordinator(DatacenterSiteDefinition site, Duration timeStep, RoomSeedPolicy seedPolicy) {
-        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(), SitePublicationObserver.NONE);
+        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(), SitePublicationObserver.NONE,
+                SiteHistoryPolicy.defaults(), SiteArchivePolicy.disabled());
+    }
+
+    /**
+     * A site that keeps as much of its own past as the given policy allows.
+     *
+     * @param site          the rooms to assemble
+     * @param timeStep      the step every room advances with
+     * @param seedPolicy    the seeds every room is built from
+     * @param historyPolicy how many full and reduced ticks to keep
+     */
+    DatacenterSiteCoordinator(
+            DatacenterSiteDefinition site,
+            Duration timeStep,
+            RoomSeedPolicy seedPolicy,
+            SiteHistoryPolicy historyPolicy
+    ) {
+        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(),
+                SitePublicationObserver.NONE, historyPolicy, SiteArchivePolicy.disabled());
+    }
+
+    /**
+     * A site that keeps its own past and writes a durable copy of it.
+     *
+     * @param site          the rooms to assemble
+     * @param timeStep      the step every room advances with
+     * @param seedPolicy    the seeds every room is built from
+     * @param historyPolicy how many full and reduced ticks to keep in memory
+     * @param archivePolicy whether, and where, to write a durable copy
+     */
+    DatacenterSiteCoordinator(
+            DatacenterSiteDefinition site,
+            Duration timeStep,
+            RoomSeedPolicy seedPolicy,
+            SiteHistoryPolicy historyPolicy,
+            SiteArchivePolicy archivePolicy
+    ) {
+        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(),
+                SitePublicationObserver.NONE, historyPolicy, archivePolicy);
+    }
+
+    /**
+     * A site with a publication observer, a history policy and an archive policy of its own.
+     *
+     * @param site                the rooms to assemble
+     * @param timeStep            the step every room advances with
+     * @param seedPolicy          the seeds every room is built from
+     * @param publicationObserver the internal seam used to exercise failures
+     * @param historyPolicy       how many full and reduced ticks to keep in memory
+     * @param archivePolicy       whether, and where, to write a durable copy
+     */
+    DatacenterSiteCoordinator(
+            DatacenterSiteDefinition site,
+            Duration timeStep,
+            RoomSeedPolicy seedPolicy,
+            SitePublicationObserver publicationObserver,
+            SiteHistoryPolicy historyPolicy,
+            SiteArchivePolicy archivePolicy
+    ) {
+        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(), publicationObserver,
+                historyPolicy, archivePolicy);
+    }
+
+    /**
+     * A site with a publication observer and a history policy of its own.
+     *
+     * @param site                the rooms to assemble
+     * @param timeStep            the step every room advances with
+     * @param seedPolicy          the seeds every room is built from
+     * @param publicationObserver the internal seam used to exercise failures
+     * @param historyPolicy       how many full and reduced ticks to keep
+     */
+    DatacenterSiteCoordinator(
+            DatacenterSiteDefinition site,
+            Duration timeStep,
+            RoomSeedPolicy seedPolicy,
+            SitePublicationObserver publicationObserver,
+            SiteHistoryPolicy historyPolicy
+    ) {
+        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(), publicationObserver,
+                historyPolicy, SiteArchivePolicy.disabled());
     }
 
     /**
@@ -273,7 +386,8 @@ final class DatacenterSiteCoordinator {
             WorkloadReadObserver workloadReadObserver
     ) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(workloadReadObserver),
-                SitePublicationObserver.NONE);
+                SitePublicationObserver.NONE, SiteHistoryPolicy.defaults(),
+                SiteArchivePolicy.disabled());
     }
 
     /**
@@ -298,7 +412,8 @@ final class DatacenterSiteCoordinator {
             RoomSeedPolicy seedPolicy,
             SitePublicationObserver publicationObserver
     ) {
-        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(), publicationObserver);
+        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(), publicationObserver,
+                SiteHistoryPolicy.defaults(), SiteArchivePolicy.disabled());
     }
 
     /**
@@ -324,7 +439,7 @@ final class DatacenterSiteCoordinator {
             SitePublicationObserver publicationObserver
     ) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(workloadReadObserver),
-                publicationObserver);
+                publicationObserver, SiteHistoryPolicy.defaults(), SiteArchivePolicy.disabled());
     }
 
     /**
@@ -339,20 +454,162 @@ final class DatacenterSiteCoordinator {
             Duration timeStep,
             RoomSeedPolicy seedPolicy,
             DatacenterSiteSessionFactory sessionFactory,
-            SitePublicationObserver publicationObserver
+            SitePublicationObserver publicationObserver,
+            SiteHistoryPolicy historyPolicy,
+            SiteArchivePolicy archivePolicy
     ) {
         Objects.requireNonNull(publicationObserver, "publicationObserver cannot be null");
+        Objects.requireNonNull(historyPolicy, "historyPolicy cannot be null");
+        Objects.requireNonNull(archivePolicy, "archivePolicy cannot be null");
         Map<RoomCode, RoomSimulationSession> assembled = sessionFactory.create(site, timeStep, seedPolicy);
         SimulationTick origin = new SimulationTick(0L, Duration.ZERO, timeStep);
         requireConsistentAssembly(site, assembled, origin);
         this.publicationObserver = publicationObserver;
+        this.historyPolicy = historyPolicy;
+        this.archivePolicy = archivePolicy;
         this.sessions = assembled;
         this.site = site;
         this.timeStep = timeStep;
         this.seedPolicy = seedPolicy;
         this.sessionFactory = sessionFactory;
         this.published = Publication.atOrigin(origin);
+        this.identity = SiteSeriesIdentity.of(site, timeStep);
+        this.history = new SiteHistoryStore(identity, historyPolicy);
+        this.archive = openArchive(identity);
         this.state = State.READY;
+    }
+
+    private SiteDurableArchive openArchive(SiteSeriesIdentity names) {
+        return new SiteDurableArchive(
+                new SiteArchiveWriter(site, names, seedPolicy, archivePolicy),
+                SiteDurableArchive.DEFAULT_QUEUE_CAPACITY);
+    }
+
+    /**
+     * The history of this site, as much of it as the policy keeps.
+     *
+     * <p>What comes back is a <b>reading</b> view. The store itself never leaves this object: the
+     * coordinator is the only thing that records into it, the only thing that clears it and the only
+     * thing that replaces it on a restart. A caller may read the series at any level and in any state,
+     * including while the site has failed, and reading changes nothing.
+     *
+     * <p>The view is bound to the <b>current</b> run. A successful {@link #restart()} opens a new run
+     * with an empty history and a new identity, and a view taken before it goes on describing the run
+     * it was taken from, which by then is no longer the one the site is advancing.
+     *
+     * @return the history of the current run
+     */
+    SiteHistoryView history() {
+        return history;
+    }
+
+    /**
+     * @return whether this site writes a durable copy of its history at all
+     */
+    boolean archiveEnabled() {
+        return archive.enabled();
+    }
+
+    /**
+     * The failure the background writer stopped at, if it has.
+     *
+     * <p>Reading it changes nothing and may be done at any time. The site observes it by itself at
+     * three barriers - before an advance, on a close and on a restart - so a caller that never
+     * reads it still cannot run on past a disk that is not being written.
+     *
+     * @return the failure, empty while the archive is healthy or off
+     */
+    Optional<SiteArchiveFailure> lastArchiveFailure() {
+        return archive.failure();
+    }
+
+    /**
+     * What the durable archive noticed and did not stop for.
+     *
+     * <p>A bounded, newest-last window of the warnings the writer produced: a destination running
+     * out of room, free space that could not be read, a directory entry that could not be
+     * synchronised. Reading it changes nothing. It is bounded on purpose, so a run that warns on
+     * every tick cannot grow a list for ever; {@link #droppedArchiveWarningCount()} says how many
+     * older ones were let go.
+     *
+     * @return the warnings still held, oldest first
+     */
+    List<SiteArchiveWarning> archiveWarnings() {
+        return archive.warnings();
+    }
+
+    /**
+     * @return how many warnings were dropped to keep the window bounded
+     */
+    long droppedArchiveWarningCount() {
+        return archive.droppedWarningCount();
+    }
+
+    /**
+     * How far the <b>disk</b> has got, which is not how far the site has got.
+     *
+     * @return the newest tick certainly on disk for every room, 0 when none is or the archive is
+     *         off. It is never ahead of {@link #lastCompletedTick()} and usually behind it,
+     *         because a period is only on disk once it has ended.
+     */
+    long lastDurableTickIndex() {
+        return archive.lastDurableTickIndex();
+    }
+
+    /**
+     * @return how many confirmed publications are waiting to be written or being written
+     */
+    int pendingArchiveCount() {
+        return archive.pendingCount();
+    }
+
+    /**
+     * Lets the background writer try again, from the publication it stopped on.
+     *
+     * <p>Nothing is dropped and nothing is skipped: the queue is exactly as the failure left it.
+     * A unit that is already on disk is recognised and not written twice.
+     *
+     * @return whether there was a failure to retry
+     */
+    boolean retryArchive() {
+        return archive.retry();
+    }
+
+    /**
+     * Waits until everything confirmed so far is on its way to disk, without closing anything.
+     *
+     * @throws SiteArchiveException if the writer failed while draining
+     */
+    void drainArchive() {
+        archive.drain();
+    }
+
+    /**
+     * Closes the site: drains the durable archive, publishes its partial period, stops its thread
+     * and lets go of its resources.
+     *
+     * <p>Idempotent. It is <b>not</b> a state of the site - there are three states and closing
+     * adds none - but a closed site refuses to advance and to restart, because neither could be
+     * made durable any more. A failure that was never resolved stops the partial period from
+     * being published: nothing is emptied before somebody has decided what to do about what could
+     * not be written, and the queue is left for them to look at.
+     *
+     * @throws SiteArchiveException if something could not be made durable
+     */
+    @Override
+    public void close() {
+        closed = true;
+        // The archive's own close is idempotent: it drains and stops once, and from then on it
+        // only repeats what is still unresolved. Short-circuiting here instead would make the
+        // second call silent about a failure the first one reported.
+        archive.close();
+    }
+
+    /**
+     * @return whether {@link #close()} has been called
+     */
+    boolean isClosed() {
+        return closed;
     }
 
     /**
@@ -390,7 +647,7 @@ final class DatacenterSiteCoordinator {
      *
      * <p><b>A pure query.</b> It captures nothing, builds nothing, aggregates nothing and advances
      * nothing: it hands back a value that already exists. Calling it any number of times reads no input
-     * sample, consumes no random generator, writes no history and leaves the rooms exactly where they
+     * sample, consumes no random generator, records nothing and leaves the rooms exactly where they
      * were — including while the site is {@code FAILED}, where it keeps returning the same instance the
      * last complete advance published.
      *
@@ -479,15 +736,32 @@ final class DatacenterSiteCoordinator {
         if (state == State.FAILED)
             throw new IllegalStateException("the site failed and cannot advance until it is restarted;"
                     + " last confirmed global tick " + published.tick().index());
+        if (closed)
+            throw new IllegalStateException("the site is closed and cannot advance");
         StepAttempt attempt = new StepAttempt();
         advancing = true;
         try {
+            // The first barrier. A durable archive that has already failed stops the site here,
+            // before a single room runs, rather than letting it run further and further ahead of
+            // a disk it is known not to be reaching. The phase only moves when the barrier
+            // actually fires, so a failure of the target arithmetic still reports its own phase.
+            Optional<SiteArchiveFailure> durable = archive.failure();
+            if (durable.isPresent()) {
+                attempt.checkingArchive();
+                throw new SiteArchiveException(durable.orElseThrow().describe(),
+                        durable.orElseThrow().durablePath(), null);
+            }
             SimulationTick target = attempt.targetComputed(nextTick());
             requireRoomsAt(sessions, published.tick(),
                     "is not at the last confirmed global tick", attempt);
             advanceRooms(target, attempt);
             return confirm(prepare(target, attempt));
         } catch (RuntimeException exception) {
+            // Whatever the history had prepared for this tick goes with the tick. Dropping it changes
+            // nothing a reader can see and evicts nothing: the windows still hold every entry they
+            // held before the attempt, down to the ones a confirmation would have pushed out.
+            history.discardPrepared();
+            archive.releaseReservation();
             state = State.FAILED;
             lastFailure = attempt.diagnose(published.tick(), roomCodes(), exception);
             throw new DatacenterSiteCoordinationException(lastFailure, exception);
@@ -557,6 +831,8 @@ final class DatacenterSiteCoordinator {
      * @throws RuntimeException propagated unwrapped from the assembly or from the checks
      */
     void restart() {
+        if (closed)
+            throw new IllegalStateException("the site is closed and cannot be restarted");
         if (advancing)
             throw new IllegalStateException("the site cannot be restarted while it is advancing");
         if (restarting)
@@ -583,11 +859,39 @@ final class DatacenterSiteCoordinator {
                 throw restartFailed(SiteRestartFailurePhase.VERIFICATION, previous, exception);
             }
 
-            // Nothing below can fail: the sessions and the publication are adopted together, each one
-            // already complete, so there is no point at which one of them has been replaced and not
-            // the other. Nothing of the old set or the old publication is kept.
+            SiteSeriesIdentity reopenedIdentity;
+            SiteHistoryStore reopened;
+            try {
+                publicationObserver.beforeRestartStage(SiteRestartFailurePhase.HISTORY_PREPARATION);
+                // A new run, with a new identity: the ticks of the run that ends here can never be
+                // mistaken for the ticks of the one that begins, however alike their numbers look.
+                // The history and the archive of the new run share it, so memory and disk agree.
+                reopenedIdentity = SiteSeriesIdentity.of(site, timeStep);
+                reopened = new SiteHistoryStore(reopenedIdentity, historyPolicy);
+            } catch (RuntimeException exception) {
+                throw restartFailed(SiteRestartFailurePhase.HISTORY_PREPARATION, previous, exception);
+            }
+            SiteDurableArchive reopenedArchive;
+            try {
+                publicationObserver.beforeRestartStage(SiteRestartFailurePhase.ARCHIVE_PREPARATION);
+                // The previous run is drained and closed before the new one is opened, so no
+                // publication of the old run can ever land in the new run's files. A failure here
+                // leaves everything of the old run in place, its pending publications included.
+                archive.close();
+                reopenedArchive = openArchive(reopenedIdentity);
+            } catch (RuntimeException exception) {
+                throw restartFailed(SiteRestartFailurePhase.ARCHIVE_PREPARATION, previous, exception);
+            }
+
+            // Nothing below can fail: the sessions, the publication and the history are adopted
+            // together, each one already complete, so there is no point at which one of them has been
+            // replaced and not the others. Nothing of the old set, the old publication or the old
+            // history is kept.
             sessions = candidate;
             published = restarted;
+            identity = reopenedIdentity;
+            history = reopened;
+            archive = reopenedArchive;
             lastFailure = null;
             lastRestartFailure = null;
             state = State.READY;
@@ -807,6 +1111,15 @@ final class DatacenterSiteCoordinator {
         if (!target.equals(snapshot.tick()))
             throw new IllegalStateException("the site snapshot does not carry the requested tick:"
                     + " expected " + target + ", found " + snapshot.tick());
+        attempt.recordingHistory();
+        publicationObserver.beforeHistoryRecord(target);
+        history.prepare(snapshot);
+        // Room on the durable side is taken before the tick is confirmed, so that handing the
+        // publication over afterwards cannot fail. This is the call that waits when the queue is
+        // full, and the last one that can fail.
+        attempt.reservingArchive();
+        publicationObserver.beforeArchiveReservation(target);
+        archive.reserve();
         return new Publication(target, snapshot);
     }
 
@@ -822,8 +1135,14 @@ final class DatacenterSiteCoordinator {
      * @return the confirmed tick
      */
     private SimulationTick confirm(Publication candidate) {
+        // The one transition of the owning thread. Three field writes and one write into a slot the
+        // history reserved while the candidate was being prepared: nothing here allocates, validates,
+        // projects or calls out, so there is no point between them at which the tick could fail to be
+        // confirmed, and no observer runs in the middle of them.
         published = candidate;
         state = State.ACTIVE;
+        history.commit();
+        archive.publish(candidate.snapshot());
         return published.tick();
     }
 
@@ -1027,6 +1346,21 @@ final class DatacenterSiteCoordinator {
             this.room = null;
         }
 
+        void recordingHistory() {
+            this.phase = SiteStepFailurePhase.HISTORY_RECORD;
+            this.room = null;
+        }
+
+        void checkingArchive() {
+            this.phase = SiteStepFailurePhase.ARCHIVE_BARRIER;
+            this.room = null;
+        }
+
+        void reservingArchive() {
+            this.phase = SiteStepFailurePhase.ARCHIVE_RESERVATION;
+            this.room = null;
+        }
+
         /**
          * Turns the tracking into the immutable diagnosis of this attempt.
          *
@@ -1057,7 +1391,8 @@ final class DatacenterSiteCoordinator {
         SiteStepFailure diagnose(SimulationTick lastCompletedTick, List<RoomCode> declared,
                 RuntimeException cause) {
             boolean beforeAnyRoomRan = phase == SiteStepFailurePhase.TARGET_PREPARATION
-                    || phase == SiteStepFailurePhase.ROOM_READINESS_CHECK;
+                    || phase == SiteStepFailurePhase.ROOM_READINESS_CHECK
+                    || phase == SiteStepFailurePhase.ARCHIVE_BARRIER;
             List<RoomCode> completedRooms;
             List<RoomCode> pendingRooms;
             if (beforeAnyRoomRan) {
