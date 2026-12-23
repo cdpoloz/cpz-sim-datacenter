@@ -4,7 +4,13 @@ import com.cpz.sim.datacenter.config.definition.DatacenterSiteDefinition;
 import com.cpz.sim.datacenter.config.definition.RoomScopedDatacenterDefinition;
 import com.cpz.sim.datacenter.config.validation.DatacenterConfigValidationException;
 import com.cpz.sim.datacenter.history.DatacenterSimulationStepSnapshot;
+import com.cpz.sim.datacenter.model.HardwareStatus;
+import com.cpz.sim.datacenter.model.RackLocation;
 import com.cpz.sim.datacenter.model.RoomCode;
+import com.cpz.sim.datacenter.model.Server;
+import com.cpz.sim.datacenter.model.ServerLocation;
+import com.cpz.sim.datacenter.model.ThermalProtectionState;
+import com.cpz.sim.datacenter.system.CoolingSystem;
 import com.cpz.sim.foundation.time.SimulationTick;
 
 import java.time.Duration;
@@ -169,6 +175,13 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
      */
     private final SitePublicationObserver publicationObserver;
 
+    /**
+     * Watches the execution phase of a targeted operation, which no source read and no publication
+     * stage reaches; it holds nothing and is {@link SiteOperationObserver#NONE} unless a caller
+     * inside the package supplied one.
+     */
+    private final SiteOperationObserver operationObserver;
+
     /** How much of its own past the site keeps; fixed for the object and carried across restarts. */
     private final SiteHistoryPolicy historyPolicy;
 
@@ -215,6 +228,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
     private State state;
     private SiteStepFailure lastFailure;
     private SiteRestartFailure lastRestartFailure;
+    private SiteOperationFailure lastOperationFailure;
 
     /**
      * Set while {@link #step()} is running, so that a reentrant {@link #step()} or {@link #restart()}
@@ -254,6 +268,24 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
     private boolean restarting;
 
     /**
+     * Set while the execution phase of a targeted operation is running, so that a reentrant
+     * {@link #step()}, {@link #restart()} or operation can be rejected.
+     *
+     * <p>An operation calls out exactly once, from inside {@link #execute}: a
+     * {@link SiteOperationObserver} runs on both edges of the change, with the entity about to be
+     * written or just written. Nothing may be started from there. A nested advance would move the
+     * rooms in the middle of a change and publish a tick taken over a half-written entity; a nested
+     * rebuild would drop the very session the change is being made in; a nested operation would
+     * write a second entity from inside the execution phase of the first, so that a failure could
+     * no longer say which change was under way.
+     *
+     * <p>Like the other two it is not a state of the site, nothing outside this class can see it,
+     * and it is not a lock. Only the outermost operation clears it, in its {@code finally}, because
+     * a rejected call never sets it. Validation sets nothing: it calls nothing that could come back.
+     */
+    private boolean operating;
+
+    /**
      * Assembles a site and leaves it ready at the origin of its logical time.
      *
      * <p>The three arguments are validated and used by {@link DatacenterSiteSessionFactory}, whose
@@ -277,7 +309,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
      */
     DatacenterSiteCoordinator(DatacenterSiteDefinition site, Duration timeStep, RoomSeedPolicy seedPolicy) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(), SitePublicationObserver.NONE,
-                SiteHistoryPolicy.defaults(), SiteArchivePolicy.disabled());
+                SiteHistoryPolicy.defaults(), SiteArchivePolicy.disabled(), SiteOperationObserver.NONE);
     }
 
     /**
@@ -295,7 +327,8 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
             SiteHistoryPolicy historyPolicy
     ) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(),
-                SitePublicationObserver.NONE, historyPolicy, SiteArchivePolicy.disabled());
+                SitePublicationObserver.NONE, historyPolicy, SiteArchivePolicy.disabled(),
+                SiteOperationObserver.NONE);
     }
 
     /**
@@ -315,7 +348,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
             SiteArchivePolicy archivePolicy
     ) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(),
-                SitePublicationObserver.NONE, historyPolicy, archivePolicy);
+                SitePublicationObserver.NONE, historyPolicy, archivePolicy, SiteOperationObserver.NONE);
     }
 
     /**
@@ -337,7 +370,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
             SiteArchivePolicy archivePolicy
     ) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(), publicationObserver,
-                historyPolicy, archivePolicy);
+                historyPolicy, archivePolicy, SiteOperationObserver.NONE);
     }
 
     /**
@@ -357,7 +390,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
             SiteHistoryPolicy historyPolicy
     ) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(), publicationObserver,
-                historyPolicy, SiteArchivePolicy.disabled());
+                historyPolicy, SiteArchivePolicy.disabled(), SiteOperationObserver.NONE);
     }
 
     /**
@@ -387,7 +420,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
     ) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(workloadReadObserver),
                 SitePublicationObserver.NONE, SiteHistoryPolicy.defaults(),
-                SiteArchivePolicy.disabled());
+                SiteArchivePolicy.disabled(), SiteOperationObserver.NONE);
     }
 
     /**
@@ -413,7 +446,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
             SitePublicationObserver publicationObserver
     ) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(), publicationObserver,
-                SiteHistoryPolicy.defaults(), SiteArchivePolicy.disabled());
+                SiteHistoryPolicy.defaults(), SiteArchivePolicy.disabled(), SiteOperationObserver.NONE);
     }
 
     /**
@@ -439,7 +472,57 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
             SitePublicationObserver publicationObserver
     ) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(workloadReadObserver),
-                publicationObserver, SiteHistoryPolicy.defaults(), SiteArchivePolicy.disabled());
+                publicationObserver, SiteHistoryPolicy.defaults(), SiteArchivePolicy.disabled(),
+                SiteOperationObserver.NONE);
+    }
+
+    /**
+     * Assembles a site whose targeted operations are reported to an observer.
+     *
+     * <p>Same construction as the three-argument form in every other respect. The observer learns,
+     * by value, which order is being carried out in which room, on both edges of the change, which
+     * is how code inside the package can watch, or interrupt, the one phase that no source read and
+     * no publication stage reaches; see {@link SiteOperationObserver}.
+     *
+     * @param site site to own, validated as a whole by the assembly stage
+     * @param timeStep simulated duration of one step, shared by every room
+     * @param seedPolicy policy that resolves the seed of each room
+     * @param operationObserver observer notified on both edges of every targeted change
+     *
+     * @throws NullPointerException if any argument is {@code null}
+     * @see #DatacenterSiteCoordinator(DatacenterSiteDefinition, Duration, RoomSeedPolicy)
+     */
+    DatacenterSiteCoordinator(
+            DatacenterSiteDefinition site,
+            Duration timeStep,
+            RoomSeedPolicy seedPolicy,
+            SiteOperationObserver operationObserver
+    ) {
+        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(),
+                SitePublicationObserver.NONE, SiteHistoryPolicy.defaults(),
+                SiteArchivePolicy.disabled(), operationObserver);
+    }
+
+    /**
+     * A site that keeps its own past, writes a durable copy of it and reports its operations.
+     *
+     * @param site              the rooms to assemble
+     * @param timeStep          the step every room advances with
+     * @param seedPolicy        the seeds every room is built from
+     * @param historyPolicy     how many full and reduced ticks to keep in memory
+     * @param archivePolicy     whether, and where, to write a durable copy
+     * @param operationObserver observer notified on both edges of every targeted change
+     */
+    DatacenterSiteCoordinator(
+            DatacenterSiteDefinition site,
+            Duration timeStep,
+            RoomSeedPolicy seedPolicy,
+            SiteHistoryPolicy historyPolicy,
+            SiteArchivePolicy archivePolicy,
+            SiteOperationObserver operationObserver
+    ) {
+        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(),
+                SitePublicationObserver.NONE, historyPolicy, archivePolicy, operationObserver);
     }
 
     /**
@@ -456,15 +539,18 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
             DatacenterSiteSessionFactory sessionFactory,
             SitePublicationObserver publicationObserver,
             SiteHistoryPolicy historyPolicy,
-            SiteArchivePolicy archivePolicy
+            SiteArchivePolicy archivePolicy,
+            SiteOperationObserver operationObserver
     ) {
         Objects.requireNonNull(publicationObserver, "publicationObserver cannot be null");
+        Objects.requireNonNull(operationObserver, "operationObserver cannot be null");
         Objects.requireNonNull(historyPolicy, "historyPolicy cannot be null");
         Objects.requireNonNull(archivePolicy, "archivePolicy cannot be null");
         Map<RoomCode, RoomSimulationSession> assembled = sessionFactory.create(site, timeStep, seedPolicy);
         SimulationTick origin = new SimulationTick(0L, Duration.ZERO, timeStep);
         requireConsistentAssembly(site, assembled, origin);
         this.publicationObserver = publicationObserver;
+        this.operationObserver = operationObserver;
         this.historyPolicy = historyPolicy;
         this.archivePolicy = archivePolicy;
         this.sessions = assembled;
@@ -681,6 +767,440 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
     }
 
     /**
+     * Puts a SUPPLY or EXHAUST unit of one room into or out of service, between two ticks.
+     *
+     * <p>The order is <b>explicit</b>: it says what the state of the unit must become, and it is
+     * never a toggle. Asking twice for the same state asks for the same thing twice, which is why a
+     * caller never has to read a state before giving an order, and why two opposite orders before
+     * the same tick simply leave the last one standing. Nothing of the controller is handed out:
+     * there is no toggle, no reset and no way to reach the cooling system through this path.
+     *
+     * <p>Both halves of the identity are required. The room is named by its {@link RoomCode}, even
+     * when the site owns one room, and the unit by its <b>local</b> code, which only means something
+     * inside that room: {@code SUPPLY-C01-C02} is declared by both rooms of the example site and is
+     * two different units, so the same call differs only by the room it names. A code one room
+     * declares and another does not is refused in the second, however valid it is in the first.
+     *
+     * <h2>When it takes effect</h2>
+     * <p>Immediately and synchronously, on the owning thread, on the real controller the room's
+     * thermal route consumes — the coupled room system or the conventional coordination stage,
+     * whichever that room was built with. Nothing is queued and nothing is deferred, so the next
+     * order sees the state this one left. What the order does <b>not</b> do is advance the site:
+     * no tick moves, no source is read, no stage runs, no capture is taken and no publication is
+     * replaced, so the change becomes visible only in the next tick that is confirmed. An order
+     * given at the origin creates no snapshot of tick {@code 0}, and an order given on an
+     * {@code ACTIVE} site leaves the last published pair exactly as it was until the next
+     * {@link #step()} confirms another.
+     *
+     * <p>The thermal demand of the room stays with the existing controller: this changes which
+     * units are in service and nothing else — not the air, not the rated capacity, not the
+     * electrical calculation and not the temperature of anything.
+     *
+     * @param room the room that declares the unit, required
+     * @param unitCode the local code of a SUPPLY or EXHAUST unit of that room, required
+     * @param enabled {@code true} to put the unit into service, {@code false} to take it out
+     *
+     * @throws SiteOperationRejectedException if the site is failed, closed, advancing or being
+     *         restarted, if either identity is missing, if the site declares no such room, if the
+     *         room declares no such unit, or if the code names a unit of the other cooling family.
+     *         Nothing is touched: the site keeps its state, its confirmed tick, its publication and
+     *         its history, and goes on accepting work
+     * @throws DatacenterSiteOperationException if the change itself fails once it has begun, which
+     *         leaves the site {@code FAILED} and requiring a restart
+     */
+    void setRoomCoolingUnitEnabled(RoomCode room, String unitCode, boolean enabled) {
+        SiteOperationRequest request = SiteOperationRequest.ofUnit(enabled
+                ? SiteOperationKind.ROOM_COOLING_ENABLE
+                : SiteOperationKind.ROOM_COOLING_DISABLE, room, unitCode);
+        RoomSimulationSession session = operableRoom(request);
+        CoolingSystem cooling = SiteOperationTargets.roomCoolingUnit(request, session);
+        execute(OperationSubject.ofUnit(request.operation(), room, unitCode),
+                () -> cooling.setEnabled(unitCode, enabled));
+    }
+
+    /**
+     * Puts a dedicated rack cooling unit of one room into or out of service, between two ticks.
+     *
+     * <p>Same shape as {@link #setRoomCoolingUnitEnabled(RoomCode, String, boolean)} and the same
+     * guarantees: the order is explicit and never a toggle, it is idempotent, it applies
+     * synchronously on the owning thread, and nothing of the controller is handed out. What differs
+     * is the <b>family</b>: this addresses the dedicated equipment of a rack, which has its own
+     * controller, its own codes and its own place in the thermal model, and the two families are
+     * never mixed. A room-unit code given here is refused, as is a dedicated code given there.
+     *
+     * <p>The unit is named by its <b>code</b>, which is the whole command path for this family; the
+     * rack it serves is resolved from the unit's own definition, by its complete
+     * {@link com.cpz.sim.datacenter.model.RackLocation} — column and rack code together, because
+     * two columns may declare the same rack code. A room that declares no dedicated cooling at all,
+     * which includes every room built on the conventional thermal route, refuses the order rather
+     * than pretending the equipment is merely unknown.
+     *
+     * <h2>What it changes, and what it does not</h2>
+     * <p>Only whether that one unit is in service. The coupled room system reads that state on the
+     * next tick and derives everything else from it as it already did: the unit's electrical power,
+     * its airflow and its nominal cooling capacity when in service, zero for all three when not.
+     * Nothing here writes local air, rated capacity, heat-rejection destination or the electrical
+     * ledger, and nothing here counts a watt: the physical consequences stay in the model, inside
+     * the room that owns them, and the electrical consumption goes on being counted exactly once,
+     * where it already was.
+     *
+     * <p>As with every targeted order, no tick moves and no publication is replaced: the effect is
+     * visible in the next confirmed tick and nowhere earlier.
+     *
+     * @param room the room that declares the unit, required
+     * @param unitCode the local code of a dedicated rack cooling unit of that room, required
+     * @param enabled {@code true} to put the unit into service, {@code false} to take it out
+     *
+     * @throws SiteOperationRejectedException if the site is failed, closed, advancing or being
+     *         restarted, if either identity is missing, if the site declares no such room, if the
+     *         room has no dedicated rack cooling, if it declares no such dedicated unit, or if the
+     *         code names a unit of the other cooling family. Nothing is touched
+     * @throws DatacenterSiteOperationException if the change itself fails once it has begun, which
+     *         leaves the site {@code FAILED} and requiring a restart
+     */
+    void setRackCoolingUnitEnabled(RoomCode room, String unitCode, boolean enabled) {
+        SiteOperationRequest request = SiteOperationRequest.ofUnit(enabled
+                ? SiteOperationKind.RACK_COOLING_ENABLE
+                : SiteOperationKind.RACK_COOLING_DISABLE, room, unitCode);
+        RoomSimulationSession session = operableRoom(request);
+        SiteOperationTargets.RackUnit target = SiteOperationTargets.rackCoolingUnit(request, session);
+        execute(OperationSubject.ofRackUnit(request.operation(), room, unitCode,
+                        target.definition().rackLocation()),
+                () -> target.system().setEnabled(unitCode, enabled));
+    }
+
+    /**
+     * Switches an installed server off by operator command.
+     *
+     * <p>Availability becomes the operator's: the server stops taking part in the input stage of
+     * its room, draws no power and carries no utilization, and it stays that way until somebody
+     * switches it on again. Nothing else about it is written here — not its load, not its power,
+     * not its temperature and not its health — those follow from the status the model already owns.
+     *
+     * <p><b>It works in thermal shutdown too, and that is the point.</b> A server the protection
+     * controller shut down is waiting for its own conditions to be met; an explicit power-off takes
+     * it over, which cancels that automatic recovery and any restart already asked for, exactly as
+     * {@code Server} defines it. The server is {@code OFFLINE} either way, but what it is waiting
+     * for is not the same, and after this order it is waiting for nothing.
+     *
+     * <p>Idempotent. Repeating it on a server that is already switched off asks for the state it is
+     * already in and changes nothing.
+     *
+     * @param room the room that installs the server, required
+     * @param location the position of the server in that room, required
+     *
+     * @throws SiteOperationRejectedException if the site cannot accept the order, if either
+     *         identity is missing, if the site declares no such room, if the room has no such
+     *         position, or if the position is a declared but empty slot. Nothing is touched
+     * @throws DatacenterSiteOperationException if the change itself fails once it has begun
+     */
+    void powerOffServer(RoomCode room, ServerLocation location) {
+        SiteOperationRequest request =
+                SiteOperationRequest.ofServer(SiteOperationKind.SERVER_POWER_OFF, room, location);
+        Server server = resolveServer(request);
+        execute(OperationSubject.ofServer(request.operation(), room, location),
+                () -> server.setStatus(HardwareStatus.OFFLINE));
+    }
+
+    /**
+     * Switches an installed server back on after an operator switched it off.
+     *
+     * <p>Only that. The order restores the availability an operator took away, and it never
+     * overrides the protection controller: a server in <b>thermal shutdown</b> is refused outright,
+     * because switching it on directly would be a way round the temperature, the minimum time and
+     * the policy its own model requires. A thermal restart has to be asked for instead, with
+     * {@link #requestServerThermalRestart(RoomCode, ServerLocation)}.
+     *
+     * <p>The two cases are told apart by the <b>protection state</b>, not by the status: a server
+     * that is {@code OFFLINE} because an operator switched it off and one that is {@code OFFLINE}
+     * because it overheated look identical from the status alone, and only one of them may be
+     * switched on here.
+     *
+     * <p><b>A server that is already operating is left exactly as it is.</b> The order is
+     * idempotent, and idempotent here means doing nothing at all, not writing a healthy status over
+     * whatever the health stage decided: a server in {@code ALERT} is operating, so repeating a
+     * power-on must not clear its alert. Health belongs to the health stage, and this order never
+     * writes it.
+     *
+     * @param room the room that installs the server, required
+     * @param location the position of the server in that room, required
+     *
+     * @throws SiteOperationRejectedException if the site cannot accept the order, if either
+     *         identity is missing, if the site declares no such room, if the room has no such
+     *         position, if the position is a declared but empty slot, or if the server is in
+     *         thermal shutdown. Nothing is touched
+     * @throws DatacenterSiteOperationException if the change itself fails once it has begun
+     */
+    void powerOnServer(RoomCode room, ServerLocation location) {
+        SiteOperationRequest request =
+                SiteOperationRequest.ofServer(SiteOperationKind.SERVER_POWER_ON, room, location);
+        Server server = resolveServer(request);
+        if (server.getThermalProtectionState() == ThermalProtectionState.SHUTDOWN)
+            throw request.reject(SiteOperationReason.THERMAL_SHUTDOWN_BLOCKS_POWER_ON);
+        // Already operating: the order asks for the state it is in, so the health of this tick -
+        // ALERT included - is left to the stage that owns it.
+        if (server.getStatus() != HardwareStatus.OFFLINE) return;
+        execute(OperationSubject.ofServer(request.operation(), room, location),
+                () -> server.setStatus(HardwareStatus.OK));
+    }
+
+    /**
+     * Asks a thermally shut-down server to come back as soon as its own conditions allow.
+     *
+     * <p>It is a <b>request</b>, not a restart. What it does is record that an operator wants the
+     * server back; whether and when it comes back is decided by the protection controller on a
+     * later tick, which still requires the temperature to have fallen to the restart threshold and
+     * the minimum shutdown time to have passed. Neither condition can be waived from here, and the
+     * request does not shorten, skip or re-evaluate either of them.
+     *
+     * <p>Under an automatic restart policy the controller needs no request at all, and this order
+     * then adds nothing to what it would have done by itself. Under a manual policy the request is
+     * what the controller is waiting for, on top of the two conditions.
+     *
+     * <p>A server that is <b>not</b> in thermal shutdown is refused: there is nothing to recover
+     * from. That includes a server an operator switched off, and every server of a room whose input
+     * mode installs no protection controller. An explicit power-off afterwards cancels a request
+     * already made, because it takes availability over.
+     *
+     * <p>Idempotent: asking again asks for the same thing.
+     *
+     * @param room the room that installs the server, required
+     * @param location the position of the server in that room, required
+     *
+     * @throws SiteOperationRejectedException if the site cannot accept the order, if either
+     *         identity is missing, if the site declares no such room, if the room has no such
+     *         position, if the position is a declared but empty slot, or if the server is not
+     *         thermally shut down. Nothing is touched
+     * @throws DatacenterSiteOperationException if the change itself fails once it has begun
+     */
+    void requestServerThermalRestart(RoomCode room, ServerLocation location) {
+        SiteOperationRequest request = SiteOperationRequest.ofServer(
+                SiteOperationKind.SERVER_THERMAL_RESTART_REQUEST, room, location);
+        Server server = resolveServer(request);
+        if (server.getThermalProtectionState() != ThermalProtectionState.SHUTDOWN)
+            throw request.reject(SiteOperationReason.NOT_THERMALLY_SHUT_DOWN);
+        execute(OperationSubject.ofServer(request.operation(), room, location),
+                server::requestThermalRestart);
+    }
+
+    /**
+     * The validation every availability order shares: the guards, the room, then the position.
+     *
+     * <p>It resolves and checks only; the transition each order allows is its own business, and it
+     * is checked afterwards, still before anything is written.
+     */
+    private Server resolveServer(SiteOperationRequest request) {
+        return SiteOperationTargets.installedServer(request, operableRoom(request));
+    }
+
+    /**
+     * Resolves the room a targeted operation would address, without addressing it.
+     *
+     * <p>It runs exactly the two checks every targeted operation starts with — the common guards of
+     * the site, then the resolution of the room — and stops there. Nothing is changed: no unit, no
+     * server, no clock, no capture, no publication and no history, so this answers whether a request
+     * <em>could</em> name that room right now, and costs the site nothing whether it could or not.
+     *
+     * <p>The two checks are ordered on purpose. A site that cannot accept work refuses before it looks
+     * a room up, so a caller is never told that a room exists by a site that would not have acted on
+     * it anyway, and never told that a room is unknown when the real answer is that the site is
+     * failed, closed or busy.
+     *
+     * <p>What comes back is the room's own code, taken from the resolved session. It is the identity
+     * the site holds, not the one the caller supplied — they are equal, because resolution is exact —
+     * and it carries nothing else: no session, model, system, engine or source is reachable through
+     * it.
+     *
+     * @param operation the order being resolved, named in a refusal even when nothing else resolves
+     * @param room the room code to resolve, which must be supplied even by a single-room site
+     * @return the code of the resolved room
+     *
+     * @throws SiteOperationRejectedException if the site is failed, closed, advancing or being
+     *         restarted, if {@code room} is {@code null}, or if the site declares no room with
+     *         exactly that code
+     */
+    RoomCode resolveRoomTarget(SiteOperationKind operation, RoomCode room) {
+        return operableRoom(SiteOperationRequest.ofRoom(operation, room)).roomCode();
+    }
+
+    /**
+     * The first two steps of every targeted operation: the guards, then the room.
+     *
+     * <p>Private on purpose. It hands back the <b>live session</b>, which is the one thing a caller
+     * outside this object must never hold, so only the operations of this coordinator reach it and
+     * {@link #resolveRoomTarget(SiteOperationKind, RoomCode)} reduces it to an identity before
+     * answering. Both steps belong to the validation phase: when either refuses, nothing of the site
+     * has been touched and nothing needs undoing.
+     *
+     * @param request what the caller asked for, carried into any refusal unchanged
+     * @return the owned session of that room
+     *
+     * @throws SiteOperationRejectedException if the site cannot accept the operation or the room does
+     *         not resolve
+     */
+    private RoomSimulationSession operableRoom(SiteOperationRequest request) {
+        requireOperable(request);
+        return SiteOperationTargets.room(request, sessions);
+    }
+
+    /**
+     * Requires the site to be standing still and able to accept a targeted operation.
+     *
+     * <p>A targeted operation applies <b>between</b> two ticks, synchronously, on the thread that owns
+     * the site. Four conditions make that impossible, and all four are refused before the request is
+     * looked at any further:
+     * <ul>
+     *   <li>the site is {@code FAILED}: it is stopped until a restart rebuilds it, and changing an
+     *       entity of a site nobody may advance would only add to what has to be thrown away;</li>
+     *   <li>the site is closed: nothing it did afterwards could be made durable;</li>
+     *   <li>the site is advancing, which is where a workload source and a publication observer run.
+     *       The rooms are half-way through a tick — some behind it, one inside it, the rest ahead of
+     *       it — so a change made from there would land in the middle of a step and be visible in a
+     *       capture of a tick it was never part of;</li>
+     *   <li>the site is being restarted, where the candidate sessions are half-prepared and the old
+     *       ones are still in place: a change would be made to a session that is about to be dropped,
+     *       or to one that is about to replace it, and neither is the site the caller meant;</li>
+     *   <li>the site is in the execution phase of another targeted operation, which is where a
+     *       {@link SiteOperationObserver} runs: a second change started from there would be made
+     *       from inside the first, and a failure could no longer say which one was under way.</li>
+     * </ul>
+     *
+     * <p>{@code READY} and {@code ACTIVE} both accept, including before the very first tick: a site
+     * standing at the origin is at rest, and an order given there simply takes effect on tick
+     * {@code 1}. Waiting for a step to have happened would make the first tick impossible to prepare.
+     *
+     * <p>A refusal here is <b>not an attempt</b>. It releases no guard, replaces no diagnosis, leaves
+     * the state, the confirmed tick, the published snapshot and the history exactly as they were, and
+     * never puts the site into {@code FAILED}: only the outermost advance or rebuild clears its own
+     * flag, in its own {@code finally}, and a rejected operation never set one.
+     *
+     * <p>It refuses <b>before anything is looked up</b>, and the refusal still carries the whole
+     * request: the room and the entity the caller named are reported back, because they are what was
+     * asked for. Reporting them is not a claim that they exist — nothing was consulted to find out,
+     * and the site would not say so even if it had been. That is the difference between the
+     * requested target and the resolved one.
+     *
+     * @param request what the caller asked for, carried into the refusal unchanged
+     *
+     * @throws SiteOperationRejectedException if the site cannot accept a targeted operation now
+     */
+    private void requireOperable(SiteOperationRequest request) {
+        if (state == State.FAILED || closed || advancing || restarting || operating)
+            throw request.reject(SiteOperationReason.SITE_NOT_OPERABLE);
+    }
+
+    /**
+     * Runs the mutation of a targeted operation, and stops the site if it fails once it has begun.
+     *
+     * <p>This is the <b>execution</b> phase, and it starts only once validation has passed: the
+     * guards admitted the site, the room resolved and the entity resolved. Everything before this
+     * call can refuse without consequence, because nothing has been touched; from this call on, an
+     * exception means the opposite — the change was under way and <b>may be partial</b>.
+     *
+     * <p>The phase is decided by the <b>point of execution</b>, never by the type of what was
+     * thrown. A {@link SiteOperationRejectedException} raised during validation never reaches this
+     * method, and one raised from inside {@code mutation} would be treated exactly like any other
+     * failure of a change that had already begun, because by then it is one.
+     *
+     * <p>A failure here stops the site: the state becomes {@code FAILED}, an immutable
+     * {@link SiteOperationFailure} is retained and the original exception is thrown inside a
+     * {@link DatacenterSiteOperationException}, wrapped exactly once. Nothing is rolled back,
+     * retried or compensated, and no advance is invented to carry the failure: the confirmed tick,
+     * the snapshot published with it, the history of the run and the durable archive are left
+     * exactly as the last complete advance left them, same instances included. The diagnosis of a
+     * failed advance and that of a failed restart are left alone too, so the three never overwrite
+     * one another. Only a restart produces a site that may be advanced again.
+     *
+     * <p>An {@link Error} is not caught and keeps propagating untouched, as it does everywhere else
+     * in this class.
+     *
+     * @param subject what the operation was addressing, for the diagnosis
+     * @param mutation the change itself, which is the only thing allowed to fail here
+     */
+    private void execute(OperationSubject subject, Runnable mutation) {
+        operating = true;
+        try {
+            operationObserver.beforeMutation(subject.operation(), subject.room());
+            mutation.run();
+            operationObserver.afterMutation(subject.operation(), subject.room());
+        } catch (RuntimeException exception) {
+            state = State.FAILED;
+            lastOperationFailure = subject.failed(published.tick(), exception);
+            throw new DatacenterSiteOperationException(lastOperationFailure, exception);
+        } finally {
+            operating = false;
+        }
+    }
+
+    /**
+     * What one targeted operation is addressing, as the values a diagnosis would need.
+     *
+     * <p>It exists so that the execution phase can describe a failure without asking anything of a
+     * session, a system or a model after that failure — which would mean reading a state nobody can
+     * vouch for. Everything it holds was known before the change started, and all of it is
+     * immutable. At most one entity component is present, because an operation addresses one entity.
+     */
+    private record OperationSubject(
+            SiteOperationKind operation,
+            RoomCode room,
+            Optional<String> unitCode,
+            Optional<RackLocation> rack,
+            Optional<ServerLocation> server
+    ) {
+
+        /** An operation addressing a cooling unit of a room, of either family. */
+        static OperationSubject ofUnit(SiteOperationKind operation, RoomCode room, String unitCode) {
+            return new OperationSubject(operation, room, Optional.of(unitCode), Optional.empty(),
+                    Optional.empty());
+        }
+
+        /** An operation addressing an installed server at one position of a room. */
+        static OperationSubject ofServer(SiteOperationKind operation, RoomCode room,
+                ServerLocation server) {
+            return new OperationSubject(operation, room, Optional.empty(), Optional.empty(),
+                    Optional.of(server));
+        }
+
+        /**
+         * An operation addressing a dedicated unit, which also names the rack it serves.
+         *
+         * <p>The rack is the complete location the unit's own definition declares, read while the
+         * unit was being resolved, so a diagnosis can say which rack was affected without asking a
+         * controller anything after a failure.
+         */
+        static OperationSubject ofRackUnit(SiteOperationKind operation, RoomCode room, String unitCode,
+                RackLocation rack) {
+            return new OperationSubject(operation, room, Optional.of(unitCode), Optional.of(rack),
+                    Optional.empty());
+        }
+
+        /** Turns this subject and a cause into the immutable diagnosis of a failed execution. */
+        SiteOperationFailure failed(SimulationTick lastCompletedTick, RuntimeException cause) {
+            return new SiteOperationFailure(operation, room, unitCode, rack, server,
+                    lastCompletedTick, cause.getClass(), messageOf(cause));
+        }
+    }
+
+    /**
+     * Returns what is known about the targeted operation that failed, if one did.
+     *
+     * <p>Empty until an operation fails <b>after its execution began</b>, and emptied again by a
+     * successful {@link #restart()}. A request that was merely refused never appears here: it
+     * carries its own {@link SiteOperationRejection}, it changed nothing and it left the site
+     * usable, so there is nothing for a site to remember about it.
+     *
+     * <p>It is kept apart from {@link #lastFailure()} and {@link #lastRestartFailure()}, which
+     * belong to advancing and to rebuilding. An operation that fails records only this one, and a
+     * site can therefore report why its last advance stopped it and why an order could not be
+     * carried out without either diagnosis hiding the other.
+     *
+     * @return the diagnosis of the failed operation, or empty when none failed
+     */
+    Optional<SiteOperationFailure> lastOperationFailure() {
+        return Optional.ofNullable(lastOperationFailure);
+    }
+
+    /**
      * Advances the whole site exactly one tick.
      *
      * <p>One call is one attempt, and an attempt either confirms a new global tick or fails. The site
@@ -733,6 +1253,9 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
         if (restarting)
             throw new IllegalStateException("the site is being restarted and cannot advance from inside"
                     + " that restart");
+        if (operating)
+            throw new IllegalStateException("the site is carrying out a targeted operation and cannot"
+                    + " advance from inside that operation");
         if (state == State.FAILED)
             throw new IllegalStateException("the site failed and cannot advance until it is restarted;"
                     + " last confirmed global tick " + published.tick().index());
@@ -838,6 +1361,9 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
         if (restarting)
             throw new IllegalStateException("the site is already being restarted and cannot be restarted"
                     + " again from inside that restart");
+        if (operating)
+            throw new IllegalStateException("the site is carrying out a targeted operation and cannot be"
+                    + " restarted from inside that operation");
 
         restarting = true;
         try {
@@ -894,6 +1420,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
             archive = reopenedArchive;
             lastFailure = null;
             lastRestartFailure = null;
+            lastOperationFailure = null;
             state = State.READY;
         } finally {
             restarting = false;
