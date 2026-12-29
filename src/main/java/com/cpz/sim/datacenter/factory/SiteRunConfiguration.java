@@ -17,9 +17,13 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * The copy of how a run was set up, kept beside what it produced.
@@ -46,13 +50,39 @@ import java.util.Objects;
  * definition with no health section is written without one, never with a null, because inventing a
  * default here would turn "the run did not configure this" into "the run configured this".
  *
+ * <h2>The declaration is the declaration</h2>
+ * <p>{@code site} is the configuration the run was given, exactly as it was given: a room that
+ * declares {@code UTILIZATION_DRIVEN} and is run as {@code POWER_DRIVEN} is written here declaring
+ * {@code UTILIZATION_DRIVEN}. What the run actually used is recorded <b>beside</b> it, room by
+ * room, in {@code effectiveModes}, which covers every room of the site and not only the replayed
+ * ones. The two are kept apart on purpose: with only the final modes there is no way back to the
+ * declaration, and with only the declaration there is no way to know what ran.
+ *
+ * <p>This is what changed in version {@code 3}. A version {@code 2} document, which this reader
+ * still accepts, recorded the <em>effective</em> declaration under {@code site} and no separate
+ * modes; reading one back therefore yields no {@link #effectiveModes()} at all rather than a
+ * guess, and its {@code site} block has to be read for what it is.
+ *
+ * <h2>What a replaying run adds</h2>
+ * <p>A run driven by recorded observations also says which ones, so that what it produced can be
+ * read back years later and tied to the data behind it: the grid it asked for, and per room the
+ * declared identity of its dataset, the exchange it belongs to, the effective mode, the retention
+ * and the SHA-256 of the bytes that were actually imported. It does <b>not</b> carry the
+ * observations themselves and it does not carry the path a workbook was read from: a path is a
+ * private detail of the machine that ran it, and a digest identifies the file without disclosing
+ * where it lived. A run that replays nothing writes no such block at all.
+ *
  * @param runId        the run this describes
  * @param siteName     the name the site declaration carries
  * @param timeStep     the step every room advanced with
  * @param periodLength how much simulated time one archived unit covers
  * @param globalSeed   the seed the room seeds were derived from
  * @param roomSeeds    the effective seed of each room, in declared order
- * @param siteJson     the site declaration, in the shape the loader reads
+ * @param siteJson     the site declaration as it was given, in the shape the loader reads
+ * @param replay       what this run replayed, or {@code null} when it generated everything
+ * @param roomModes    the declared and effective mode of every room, copied defensively and in
+ *                     declaration order, or {@code null} for a document of a version that did not
+ *                     record them; read through {@link #effectiveModes()}
  */
 record SiteRunConfiguration(
         String runId,
@@ -61,11 +91,96 @@ record SiteRunConfiguration(
         Duration periodLength,
         long globalSeed,
         Map<RoomCode, Long> roomSeeds,
-        String siteJson
+        String siteJson,
+        RunReplay replay,
+        List<RunRoomMode> roomModes
 ) {
 
-    /** The version of this document's envelope. */
-    static final int VERSION = 1;
+    /**
+     * What one room declared and what it actually ran with.
+     *
+     * <p>Recorded for every room, replayed or generated, and equal on both sides whenever the run
+     * substituted nothing. Reading the declaration is never a matter of inverting this: the whole
+     * declaration is in {@code site}, and this says what was done to it.
+     *
+     * @param roomCode the room, exactly as declared
+     * @param declaredMode the mode its configuration carries
+     * @param effectiveMode the mode the run advanced it with
+     */
+    record RunRoomMode(String roomCode, String declaredMode, String effectiveMode) {
+
+        RunRoomMode {
+            Objects.requireNonNull(roomCode, "roomCode cannot be null");
+            Objects.requireNonNull(declaredMode, "declaredMode cannot be null");
+            Objects.requireNonNull(effectiveMode, "effectiveMode cannot be null");
+        }
+
+        /** @return whether the run advanced this room with the mode it declares */
+        boolean unchanged() {
+            return declaredMode.equals(effectiveMode);
+        }
+    }
+
+    /**
+     * The grid a replaying run asked for, and the datasets each of its rooms was given.
+     *
+     * @param startUtc the instant its first point named
+     * @param points how many points it had
+     * @param step the simulated duration between two points, which is also the tick
+     * @param rooms one entry per replayed room, in the order the run named them
+     */
+    record RunReplay(Instant startUtc, int points, Duration step, List<RunDataset> rooms) {
+
+        RunReplay {
+            Objects.requireNonNull(startUtc, "startUtc cannot be null");
+            Objects.requireNonNull(step, "step cannot be null");
+            rooms = List.copyOf(Objects.requireNonNull(rooms, "rooms cannot be null"));
+        }
+    }
+
+    /**
+     * One room's dataset, by identity and digest rather than by content or location.
+     *
+     * @param roomCode the room that replayed it
+     * @param mode the effective input mode of that room
+     * @param datasetId the identity the run declared and the workbook carried
+     * @param configurationId the exchange the workbook belongs to
+     * @param configurationVersion the version of that exchange
+     * @param partId the part the run declared, when it declared one
+     * @param sha256 the digest of the bytes that were imported
+     * @param maximumHold how long one of its observations stayed usable, exclusive
+     */
+    record RunDataset(String roomCode, String mode, String datasetId, String configurationId,
+            String configurationVersion, String partId, String sha256, Duration maximumHold) {
+
+        RunDataset {
+            Objects.requireNonNull(roomCode, "roomCode cannot be null");
+            Objects.requireNonNull(mode, "mode cannot be null");
+            Objects.requireNonNull(datasetId, "datasetId cannot be null");
+            Objects.requireNonNull(configurationId, "configurationId cannot be null");
+            Objects.requireNonNull(configurationVersion, "configurationVersion cannot be null");
+            Objects.requireNonNull(sha256, "sha256 cannot be null");
+            Objects.requireNonNull(maximumHold, "maximumHold cannot be null");
+        }
+
+        /** @return the part the run declared, when it declared one */
+        Optional<String> declaredPart() {
+            return Optional.ofNullable(partId);
+        }
+    }
+
+    /**
+     * The version this writer produces.
+     *
+     * <p>Version {@code 1} had no {@code replay} block; version {@code 2} added it and wrote the
+     * effective declaration under {@code site}; version {@code 3} writes the declaration as it was
+     * given and records the effective modes separately. All three are still read, because a run
+     * archived under an older writer is not an unreadable run.
+     */
+    static final int VERSION = 3;
+
+    /** The oldest envelope this reader understands. */
+    static final int OLDEST_READABLE_VERSION = 1;
 
     /** The magic that opens the document. */
     static final String MAGIC = "cpz-sim-datacenter-run-configuration";
@@ -84,7 +199,45 @@ record SiteRunConfiguration(
         Objects.requireNonNull(periodLength, "periodLength cannot be null");
         Objects.requireNonNull(siteJson, "siteJson cannot be null");
         roomSeeds = Map.copyOf(Objects.requireNonNull(roomSeeds, "roomSeeds cannot be null"));
+        // Absence is a value here, so a null list stays null rather than becoming an empty one;
+        // a list that is there is copied, because a caller that keeps its own must not be able to
+        // change what this document says afterwards.
+        if (roomModes != null)
+            roomModes = List.copyOf(roomModes);
         if (siteJson.isBlank()) throw new IllegalArgumentException("siteJson cannot be blank");
+    }
+
+    /**
+     * Reads how a run that generated everything was set up.
+     *
+     * @param site       the declaration the run was assembled from
+     * @param identity   the names of the run
+     * @param seedPolicy the seeds its rooms were built from
+     * @param policy     where it writes and how long a period lasts
+     * @return the configuration of that run
+     */
+    static SiteRunConfiguration of(DatacenterSiteDefinition site, SiteSeriesIdentity identity,
+            RoomSeedPolicy seedPolicy, SiteArchivePolicy policy) {
+        return of(site, site, identity, seedPolicy, policy, null);
+    }
+
+    /**
+     * The declared and effective mode of every room, when the document records them.
+     *
+     * @return one entry per room in declaration order, or empty for a document of a version that
+     *         did not record them
+     */
+    Optional<List<RunRoomMode>> effectiveModes() {
+        return Optional.ofNullable(roomModes);
+    }
+
+    /**
+     * What this run replayed, when it replayed anything.
+     *
+     * @return the grid and the datasets, or empty for a run that generated everything
+     */
+    Optional<RunReplay> replayed() {
+        return Optional.ofNullable(replay);
     }
 
     /**
@@ -96,16 +249,61 @@ record SiteRunConfiguration(
      * @param policy     where it writes and how long a period lasts
      * @return the configuration of that run
      */
-    static SiteRunConfiguration of(DatacenterSiteDefinition site, SiteSeriesIdentity identity,
-            RoomSeedPolicy seedPolicy, SiteArchivePolicy policy) {
-        Objects.requireNonNull(site, "site cannot be null");
+    static SiteRunConfiguration of(DatacenterSiteDefinition declared,
+            DatacenterSiteDefinition effective, SiteSeriesIdentity identity,
+            RoomSeedPolicy seedPolicy, SiteArchivePolicy policy, SiteDatasetImport datasets) {
+        Objects.requireNonNull(declared, "declared cannot be null");
+        Objects.requireNonNull(effective, "effective cannot be null");
         Objects.requireNonNull(identity, "identity cannot be null");
         Objects.requireNonNull(seedPolicy, "seedPolicy cannot be null");
         Objects.requireNonNull(policy, "policy cannot be null");
         Map<RoomCode, Long> seeds = new LinkedHashMap<>();
         for (RoomCode room : identity.roomCodes()) seeds.put(room, seedPolicy.seedFor(room));
-        return new SiteRunConfiguration(identity.runId(), site.name(), identity.timeStep(),
-                policy.periodLength(), seedPolicy.globalSeed(), seeds, siteDocument(site));
+        return new SiteRunConfiguration(identity.runId(), declared.name(), identity.timeStep(),
+                policy.periodLength(), seedPolicy.globalSeed(), seeds, siteDocument(declared),
+                replayOf(datasets), modesOf(declared, effective));
+    }
+
+    /**
+     * The declared and effective mode of every room, in declaration order.
+     *
+     * <p>Both sites name the same rooms: the effective one is a copy of the declared one with
+     * modes substituted, so they are paired by room code and by nothing else.
+     */
+    private static List<RunRoomMode> modesOf(DatacenterSiteDefinition declared,
+            DatacenterSiteDefinition effective) {
+        Map<RoomCode, String> running = new LinkedHashMap<>();
+        for (RoomScopedDatacenterDefinition room : effective.rooms())
+            running.put(room.roomCode(), room.definition().dataInputMode().name());
+        List<RunRoomMode> modes = new ArrayList<>();
+        for (RoomScopedDatacenterDefinition room : declared.rooms()) {
+            String declaredMode = room.definition().dataInputMode().name();
+            modes.add(new RunRoomMode(room.roomCode().value(), declaredMode,
+                    running.getOrDefault(room.roomCode(), declaredMode)));
+        }
+        return modes;
+    }
+
+    /** The replay block of a run, or nothing at all when it replayed nothing. */
+    private static RunReplay replayOf(SiteDatasetImport datasets) {
+        if (datasets == null || datasets.roomsByCode().isEmpty()) return null;
+        List<RunDataset> rooms = new ArrayList<>();
+        datasets.roomsByCode().forEach((room, imported) -> rooms.add(new RunDataset(
+                room.value(), imported.mode().name(),
+                // The validated identity, not the expected one. Validation already refused any
+                // field the run declared and the workbook contradicted, so where a value was
+                // declared these are the same string; where it was not, this is the only place the
+                // real one survives.
+                imported.datasetIdInWorkbook().orElseGet(() -> imported.binding().datasetId()),
+                imported.metadataText("configurationId")
+                        .orElseGet(() -> imported.binding().configurationId()),
+                imported.metadataText("configurationVersion")
+                        .orElseGet(() -> imported.binding().configurationVersion()),
+                imported.metadataText("partId").orElseGet(() -> imported.binding().partId()
+                        .orElse(null)),
+                imported.sha256(), imported.maximumHold())));
+        SiteDatasetPlan plan = datasets.plan();
+        return new RunReplay(plan.startUtc(), plan.points(), plan.step(), rooms);
     }
 
     /**
@@ -126,6 +324,33 @@ record SiteRunConfiguration(
             entry.put("roomCode", room.value());
             entry.put("seed", seed);
         });
+        if (replay != null) {
+            ObjectNode block = envelope.putObject("replay");
+            block.put("startUtc", replay.startUtc().toString());
+            block.put("points", replay.points());
+            block.put("stepNanos", replay.step().toNanos());
+            ArrayNode rooms = block.putArray("rooms");
+            for (RunDataset dataset : replay.rooms()) {
+                ObjectNode entry = rooms.addObject();
+                entry.put("roomCode", dataset.roomCode());
+                entry.put("mode", dataset.mode());
+                entry.put("datasetId", dataset.datasetId());
+                entry.put("configurationId", dataset.configurationId());
+                entry.put("configurationVersion", dataset.configurationVersion());
+                if (dataset.partId() != null) entry.put("partId", dataset.partId());
+                entry.put("sha256", dataset.sha256());
+                entry.put("maximumHoldNanos", dataset.maximumHold().toNanos());
+            }
+        }
+        if (roomModes != null) {
+            ArrayNode modes = envelope.putArray("effectiveModes");
+            for (RunRoomMode mode : roomModes) {
+                ObjectNode entry = modes.addObject();
+                entry.put("roomCode", mode.roomCode());
+                entry.put("declaredMode", mode.declaredMode());
+                entry.put("effectiveMode", mode.effectiveMode());
+            }
+        }
         envelope.set("site", read(siteJson));
         String body = write(envelope);
         return "#" + MAGIC + " " + VERSION + " " + digestOf(body) + "\n" + body + "\n";
@@ -158,9 +383,10 @@ record SiteRunConfiguration(
             throw new SiteArchiveException("a run configuration must say which version it is: "
                     + header, malformed);
         }
-        if (version != VERSION)
+        if (version < OLDEST_READABLE_VERSION || version > VERSION)
             throw new SiteArchiveException("this run configuration is version " + version
-                    + " and this reader knows version " + VERSION + "; it will not guess");
+                    + " and this reader knows versions " + OLDEST_READABLE_VERSION + " to "
+                    + VERSION + "; it will not guess");
         String found = digestOf(body);
         if (!found.equals(parts[2]))
             throw new SiteArchiveException("this run configuration no longer matches its own"
@@ -170,6 +396,19 @@ record SiteRunConfiguration(
         Map<RoomCode, Long> seeds = new LinkedHashMap<>();
         for (JsonNode entry : envelope.path("roomSeeds"))
             seeds.put(new RoomCode(entry.path("roomCode").asText()), entry.path("seed").asLong());
+        // A version 1 document simply has no replay block, and an absent block stays absent
+        // rather than becoming an empty run that replayed nothing in particular.
+        JsonNode block = envelope.path("replay");
+        RunReplay replayed = block.isMissingNode() || block.isNull() ? null : new RunReplay(
+                Instant.parse(block.path("startUtc").asText()),
+                block.path("points").asInt(),
+                Duration.ofNanos(block.path("stepNanos").asLong()),
+                datasetsOf(block.path("rooms")));
+        // Same rule for the modes: a version that did not record them leaves them absent, and
+        // absent is what comes back. Nothing is derived from the declaration to fill the gap.
+        JsonNode modes = envelope.path("effectiveModes");
+        List<RunRoomMode> roomModes = modes.isMissingNode() || modes.isNull() ? null
+                : modesOf(modes);
         return new SiteRunConfiguration(
                 envelope.path("runId").asText(),
                 envelope.path("siteName").asText(),
@@ -177,7 +416,32 @@ record SiteRunConfiguration(
                 Duration.ofNanos(envelope.path("periodNanos").asLong()),
                 envelope.path("globalSeed").asLong(),
                 seeds,
-                write(envelope.path("site")));
+                write(envelope.path("site")),
+                replayed,
+                roomModes);
+    }
+
+    private static List<RunRoomMode> modesOf(JsonNode modes) {
+        List<RunRoomMode> rooms = new ArrayList<>();
+        for (JsonNode entry : modes)
+            rooms.add(new RunRoomMode(entry.path("roomCode").asText(),
+                    entry.path("declaredMode").asText(), entry.path("effectiveMode").asText()));
+        return rooms;
+    }
+
+    private static List<RunDataset> datasetsOf(JsonNode rooms) {
+        List<RunDataset> datasets = new ArrayList<>();
+        for (JsonNode entry : rooms)
+            datasets.add(new RunDataset(
+                    entry.path("roomCode").asText(),
+                    entry.path("mode").asText(),
+                    entry.path("datasetId").asText(),
+                    entry.path("configurationId").asText(),
+                    entry.path("configurationVersion").asText(),
+                    entry.hasNonNull("partId") ? entry.path("partId").asText() : null,
+                    entry.path("sha256").asText(),
+                    Duration.ofNanos(entry.path("maximumHoldNanos").asLong())));
+        return datasets;
     }
 
     /**

@@ -107,7 +107,8 @@ record SiteStepFailure(
      *       {@link SiteStepFailurePhase#ARCHIVE_RESERVATION} report every room, because by then the
      *       traversal finished. A candidate the site refuses does not take those captures back, and
      *       neither does a history that would not accept it nor an archive with no room for it;</li>
-     *   <li>{@link SiteStepFailurePhase#ARCHIVE_BARRIER} reports none: it stops the attempt before
+     *   <li>{@link SiteStepFailurePhase#ARCHIVE_BARRIER} and
+     *       {@link SiteStepFailurePhase#DATASET_PRECHECK} report none: both stop the attempt before
      *       any room runs.</li>
      * </ul>
      *
@@ -120,8 +121,8 @@ record SiteStepFailure(
      */
     List<RoomCode> capturedRooms() {
         return switch (phase) {
-            case TARGET_PREPARATION, ROOM_READINESS_CHECK, ROOM_EXECUTION, RETURNED_TICK_CHECK,
-                    ROOM_CLOCK_CHECK -> List.of();
+            case TARGET_PREPARATION, ROOM_READINESS_CHECK, DATASET_PRECHECK, ROOM_EXECUTION,
+                    RETURNED_TICK_CHECK, ROOM_CLOCK_CHECK -> List.of();
             case ROOM_CAPTURE -> capturedBeforeTheNamedRoom();
             case ARCHIVE_BARRIER -> List.of();
             case SITE_SNAPSHOT_ASSEMBLY, HISTORY_RECORD, ARCHIVE_RESERVATION -> completedRooms;

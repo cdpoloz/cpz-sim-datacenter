@@ -669,6 +669,7 @@ argument; by default it uses `data/config/demo-datacenter-medium.json`.
 - [Multi-room sites](docs/configuration.md#multi-room-sites)
 - [Multi-room site history](docs/site-history.md)
 - [Customer Dataset Import and Replay](docs/customer-datasets.md)
+- [Multi-room replay](docs/site-replay.md)
 - [Workloads](docs/workloads.md)
 - [Energy Snapshot](docs/energy-snapshot.md)
 - [Cooling System](docs/cooling.md)

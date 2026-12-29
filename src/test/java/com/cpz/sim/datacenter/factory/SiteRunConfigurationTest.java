@@ -243,7 +243,9 @@ class SiteRunConfigurationTest {
         // Neither a document of another format nor one of another version is guessed at.
         Files.writeString(path, "hello\n{}\n", StandardCharsets.UTF_8);
         assertThrows(SiteArchiveException.class, () -> reader.readRunConfiguration(runId));
-        Files.writeString(path, document.replaceFirst(" 1 ", " 99 "), StandardCharsets.UTF_8);
+        // The version is the second token of the header, whatever this writer currently produces.
+        Files.writeString(path, document.replaceFirst("^(#\\S+) \\d+ ", "$1 99 "),
+                StandardCharsets.UTF_8);
         assertThrows(SiteArchiveException.class, () -> reader.readRunConfiguration(runId));
         Files.delete(path);
         assertThrows(SiteArchiveException.class, () -> reader.readRunConfiguration(runId));
