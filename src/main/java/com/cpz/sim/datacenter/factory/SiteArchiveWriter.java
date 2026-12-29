@@ -144,6 +144,20 @@ final class SiteArchiveWriter implements SiteArchiveSink {
     private final SiteSeriesIdentity identity;
     private final RoomSeedPolicy seedPolicy;
     private final SiteArchivePolicy policy;
+
+    /**
+     * The observations this run replays, when it replays any, so the run configuration can say
+     * which datasets drove it. Only their identities, modes, retentions and digests are written:
+     * never a workbook and never the path one was read from.
+     */
+    private SiteDatasetImport datasets;
+
+    /**
+     * The configuration the run was <b>given</b>, which is what the run configuration records, as
+     * opposed to {@link #site}, the effective copy the rooms were actually assembled from. They
+     * are the same object unless a replay plan substituted a mode somewhere.
+     */
+    private DatacenterSiteDefinition declaredSite;
     private final Map<RoomCode, OpenBlock> openByRoom = new LinkedHashMap<>();
     private final NavigableMap<Long, PeriodProgress> unsettledPeriods = new TreeMap<>();
     private final List<SiteArchiveWarning> carriedWarnings = new ArrayList<>();
@@ -168,6 +182,38 @@ final class SiteArchiveWriter implements SiteArchiveSink {
     SiteArchiveWriter(DatacenterSiteDefinition site, SiteSeriesIdentity identity,
             RoomSeedPolicy seedPolicy, SiteArchivePolicy policy) {
         this(site, identity, seedPolicy, policy, SiteArchiveFileSystem.REAL);
+    }
+
+    /**
+     * Opens a writer for a run that replays recorded observations.
+     *
+     * @param site       the declaration the run was assembled from
+     * @param identity   the names of the run, which every unit repeats
+     * @param seedPolicy the seeds the rooms were built from
+     * @param policy     where to write and how long a period lasts
+     * @param datasets   the observations the run replays, or {@code null} when it replays none
+     */
+    SiteArchiveWriter(DatacenterSiteDefinition site, SiteSeriesIdentity identity,
+            RoomSeedPolicy seedPolicy, SiteArchivePolicy policy, SiteDatasetImport datasets) {
+        this(site, site, identity, seedPolicy, policy, datasets);
+    }
+
+    /**
+     * Opens a writer for a run whose effective configuration differs from the one it was given.
+     *
+     * @param declaredSite the configuration the run was given, recorded as the declaration
+     * @param site         the effective copy the rooms were assembled from
+     * @param identity     the names of the run, which every unit repeats
+     * @param seedPolicy   the seeds the rooms were built from
+     * @param policy       where to write and how long a period lasts
+     * @param datasets     the observations the run replays, or {@code null} when it replays none
+     */
+    SiteArchiveWriter(DatacenterSiteDefinition declaredSite, DatacenterSiteDefinition site,
+            SiteSeriesIdentity identity, RoomSeedPolicy seedPolicy, SiteArchivePolicy policy,
+            SiteDatasetImport datasets) {
+        this(site, identity, seedPolicy, policy, SiteArchiveFileSystem.REAL);
+        this.declaredSite = declaredSite;
+        this.datasets = datasets;
     }
 
     /**
@@ -456,7 +502,10 @@ final class SiteArchiveWriter implements SiteArchiveSink {
         Path directory = SiteArchiveLayout.runDirectory(root, identity.runId());
         Path target = directory.resolve(SiteRunConfiguration.FILE_NAME);
         if (!configurationPublished) {
-            String document = SiteRunConfiguration.of(site, identity, seedPolicy, policy).document();
+            String document = SiteRunConfiguration
+                    .of(declaredSite == null ? site : declaredSite, site, identity, seedPolicy,
+                            policy, datasets)
+                    .document();
             byte[] bytes = document.getBytes(StandardCharsets.UTF_8);
             try {
                 Files.createDirectories(directory);

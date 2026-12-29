@@ -37,6 +37,12 @@ enum SiteStepFailurePhase {
      */
     ROOM_READINESS_CHECK,
 
+    /**
+     * Checking, before any engine of the tick runs, that every replayed room can answer the
+     * instant this tick asks for. Nothing has advanced or been consumed when it fires.
+     */
+    DATASET_PRECHECK,
+
     /** Running one room: its {@code step()} threw. */
     ROOM_EXECUTION,
 

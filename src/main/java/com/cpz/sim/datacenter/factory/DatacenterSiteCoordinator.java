@@ -4,11 +4,14 @@ import com.cpz.sim.datacenter.config.definition.DatacenterSiteDefinition;
 import com.cpz.sim.datacenter.config.definition.RoomScopedDatacenterDefinition;
 import com.cpz.sim.datacenter.config.validation.DatacenterConfigValidationException;
 import com.cpz.sim.datacenter.history.DatacenterSimulationStepSnapshot;
+import com.cpz.sim.datacenter.input.DatacenterDataInputMode;
+import com.cpz.sim.datacenter.model.Datacenter;
 import com.cpz.sim.datacenter.model.HardwareStatus;
 import com.cpz.sim.datacenter.model.RackLocation;
 import com.cpz.sim.datacenter.model.RoomCode;
 import com.cpz.sim.datacenter.model.Server;
 import com.cpz.sim.datacenter.model.ServerLocation;
+import com.cpz.sim.datacenter.snapshot.ServerEnergySnapshot;
 import com.cpz.sim.datacenter.model.ThermalProtectionState;
 import com.cpz.sim.datacenter.system.CoolingSystem;
 import com.cpz.sim.foundation.time.SimulationTick;
@@ -19,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalDouble;
 
 /**
  * The single owner of the simulation sessions of one site.
@@ -154,9 +158,21 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
     }
 
     /**
+     * The configuration this site was <b>given</b>, kept whole and untouched. When a replay plan
+     * substitutes a mode, this is still the declaration: it is what the run configuration records,
+     * and the only thing that can answer what the site was asked to be. Nothing is ever rebuilt
+     * from the effective modes to recover it.
+     */
+    private final DatacenterSiteDefinition declaredSite;
+
+    /**
      * The three arguments the site was built from, kept verbatim so {@link #restart()} can rebuild
      * every session from them alone, without reading any file again. They are the whole basis of a
      * rebuild: no seed, override, configuration or duration ever changes.
+     *
+     * <p>This is the <b>effective</b> declaration: the one the plan produced, which is what the
+     * rooms, the snapshots, the identity and the archived units are built from, so advancing and
+     * restarting keep the composition the run actually has.
      */
     private final DatacenterSiteDefinition site;
     private final Duration timeStep;
@@ -168,6 +184,26 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
      * keeping it retains nothing from the run it built.
      */
     private final DatacenterSiteSessionFactory sessionFactory;
+
+    /**
+     * How this run is driven, when it is driven by recorded observations at all, or {@code null}
+     * for a site that generates everything. Fixed for the object: a restart replays the same plan.
+     */
+    private final SiteDatasetPlan plan;
+
+    /**
+     * The observations of the plan, read from disk <b>once</b> and kept as values. A restart
+     * rebuilds every session from these and never opens a workbook again, so the files may be
+     * moved or deleted after the site exists. {@code null} when there is no plan.
+     */
+    private final SiteDatasetImport datasets;
+
+    /**
+     * The coverage check bound to the <em>current</em> sessions, because it reads the servers those
+     * sessions installed. Replaced as a whole by a successful restart, like the sessions it
+     * belongs to. {@code null} when there is no plan.
+     */
+    private SiteDatasetCoverage coverage;
 
     /**
      * Watches the capture and the assembly of a step, which no source read can reach; it holds nothing
@@ -309,7 +345,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
      */
     DatacenterSiteCoordinator(DatacenterSiteDefinition site, Duration timeStep, RoomSeedPolicy seedPolicy) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(), SitePublicationObserver.NONE,
-                SiteHistoryPolicy.defaults(), SiteArchivePolicy.disabled(), SiteOperationObserver.NONE);
+                SiteHistoryPolicy.defaults(), SiteArchivePolicy.disabled(), SiteOperationObserver.NONE, null);
     }
 
     /**
@@ -328,7 +364,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
     ) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(),
                 SitePublicationObserver.NONE, historyPolicy, SiteArchivePolicy.disabled(),
-                SiteOperationObserver.NONE);
+                SiteOperationObserver.NONE, null);
     }
 
     /**
@@ -348,7 +384,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
             SiteArchivePolicy archivePolicy
     ) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(),
-                SitePublicationObserver.NONE, historyPolicy, archivePolicy, SiteOperationObserver.NONE);
+                SitePublicationObserver.NONE, historyPolicy, archivePolicy, SiteOperationObserver.NONE, null);
     }
 
     /**
@@ -370,7 +406,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
             SiteArchivePolicy archivePolicy
     ) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(), publicationObserver,
-                historyPolicy, archivePolicy, SiteOperationObserver.NONE);
+                historyPolicy, archivePolicy, SiteOperationObserver.NONE, null);
     }
 
     /**
@@ -390,7 +426,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
             SiteHistoryPolicy historyPolicy
     ) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(), publicationObserver,
-                historyPolicy, SiteArchivePolicy.disabled(), SiteOperationObserver.NONE);
+                historyPolicy, SiteArchivePolicy.disabled(), SiteOperationObserver.NONE, null);
     }
 
     /**
@@ -420,7 +456,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
     ) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(workloadReadObserver),
                 SitePublicationObserver.NONE, SiteHistoryPolicy.defaults(),
-                SiteArchivePolicy.disabled(), SiteOperationObserver.NONE);
+                SiteArchivePolicy.disabled(), SiteOperationObserver.NONE, null);
     }
 
     /**
@@ -446,7 +482,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
             SitePublicationObserver publicationObserver
     ) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(), publicationObserver,
-                SiteHistoryPolicy.defaults(), SiteArchivePolicy.disabled(), SiteOperationObserver.NONE);
+                SiteHistoryPolicy.defaults(), SiteArchivePolicy.disabled(), SiteOperationObserver.NONE, null);
     }
 
     /**
@@ -473,7 +509,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
     ) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(workloadReadObserver),
                 publicationObserver, SiteHistoryPolicy.defaults(), SiteArchivePolicy.disabled(),
-                SiteOperationObserver.NONE);
+                SiteOperationObserver.NONE, null);
     }
 
     /**
@@ -500,7 +536,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
     ) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(),
                 SitePublicationObserver.NONE, SiteHistoryPolicy.defaults(),
-                SiteArchivePolicy.disabled(), operationObserver);
+                SiteArchivePolicy.disabled(), operationObserver, null);
     }
 
     /**
@@ -522,7 +558,110 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
             SiteOperationObserver operationObserver
     ) {
         this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(),
-                SitePublicationObserver.NONE, historyPolicy, archivePolicy, operationObserver);
+                SitePublicationObserver.NONE, historyPolicy, archivePolicy, operationObserver, null);
+    }
+
+    /**
+     * Assembles a site whose run replays recorded observations.
+     *
+     * <p>The plan says, room by room, where that room's server inputs come from and under which
+     * effective mode, and it says the one grid every room is asked for. Preparing a site like this
+     * does, in order and <b>before</b> this object exists: it builds the effective declaration from
+     * the plan, builds the models once, reads and checks every workbook the plan names, assembles
+     * the sessions over those same models, and finally requires the observations to reach every
+     * point of the grid. Any of those failing throws and produces no coordinator, which is what
+     * "an invalid preparation cannot start" means here.
+     *
+     * <p>Once it returns, nothing is read from disk again. The observations are values, so the
+     * workbooks may be moved or deleted and a {@link #restart()} still rebuilds the same run from
+     * memory.
+     *
+     * <p>Everything else is the three-argument form: the same states, the same confirmed tick, the
+     * same publication, the same history and the same archive. A run with a plan is not a
+     * different kind of site, and rooms the plan drives synthetically behave exactly as they would
+     * with no plan at all.
+     *
+     * @param site site to own, whose rooms the plan must name exactly
+     * @param timeStep simulated duration of one step, shared by every room
+     * @param seedPolicy policy that resolves the seed of each room
+     * @param plan how this run is driven
+     *
+     * @throws NullPointerException if any argument is {@code null}
+     * @throws IllegalArgumentException if the plan and the site disagree, or if a room's effective
+     *         mode is incompatible with what that room declares
+     * @throws SiteDatasetImportException if a workbook cannot be read, does not match its declared
+     *         link, breaks a dataset rule or lacks the metric its mode replays
+     * @throws SiteDatasetAvailabilityException if the observations do not reach every point
+     * @see #DatacenterSiteCoordinator(DatacenterSiteDefinition, Duration, RoomSeedPolicy)
+     */
+    DatacenterSiteCoordinator(
+            DatacenterSiteDefinition site,
+            Duration timeStep,
+            RoomSeedPolicy seedPolicy,
+            SiteDatasetPlan plan
+    ) {
+        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(),
+                SitePublicationObserver.NONE, SiteHistoryPolicy.defaults(),
+                SiteArchivePolicy.disabled(), SiteOperationObserver.NONE,
+                Objects.requireNonNull(plan, "plan cannot be null"));
+    }
+
+    /**
+     * Assembles a replaying site whose workload reads are reported to an observer.
+     *
+     * <p>Same preparation as the four-argument form. The observer learns, by value, which room
+     * read at which tick, which is how code inside the package can watch a traversal or make a
+     * room fail in a controlled way; it neither supplies nor replaces a source, recorded or
+     * generated.
+     *
+     * @param site site to own, whose rooms the plan must name exactly
+     * @param timeStep simulated duration of one step, shared by every room
+     * @param seedPolicy policy that resolves the seed of each room
+     * @param plan how this run is driven
+     * @param workloadReadObserver observer notified on every effective workload read
+     *
+     * @throws NullPointerException if any argument is {@code null}
+     * @see #DatacenterSiteCoordinator(DatacenterSiteDefinition, Duration, RoomSeedPolicy, SiteDatasetPlan)
+     */
+    DatacenterSiteCoordinator(
+            DatacenterSiteDefinition site,
+            Duration timeStep,
+            RoomSeedPolicy seedPolicy,
+            SiteDatasetPlan plan,
+            WorkloadReadObserver workloadReadObserver
+    ) {
+        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(workloadReadObserver),
+                SitePublicationObserver.NONE, SiteHistoryPolicy.defaults(),
+                SiteArchivePolicy.disabled(), SiteOperationObserver.NONE,
+                Objects.requireNonNull(plan, "plan cannot be null"));
+    }
+
+    /**
+     * A replaying site that keeps its own past, writes a durable copy of it and reports both its
+     * publication stages and its targeted operations.
+     *
+     * @param site              the rooms to assemble
+     * @param timeStep          the step every room advances with
+     * @param seedPolicy        the seeds every room is built from
+     * @param plan              how this run is driven
+     * @param historyPolicy     how many full and reduced ticks to keep in memory
+     * @param archivePolicy     whether, and where, to write a durable copy
+     * @param publicationObserver observer notified before each capture and before the assembly
+     * @param operationObserver observer notified on both edges of every targeted change
+     */
+    DatacenterSiteCoordinator(
+            DatacenterSiteDefinition site,
+            Duration timeStep,
+            RoomSeedPolicy seedPolicy,
+            SiteDatasetPlan plan,
+            SiteHistoryPolicy historyPolicy,
+            SiteArchivePolicy archivePolicy,
+            SitePublicationObserver publicationObserver,
+            SiteOperationObserver operationObserver
+    ) {
+        this(site, timeStep, seedPolicy, new DatacenterSiteSessionFactory(), publicationObserver,
+                historyPolicy, archivePolicy, operationObserver,
+                Objects.requireNonNull(plan, "plan cannot be null"));
     }
 
     /**
@@ -540,26 +679,54 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
             SitePublicationObserver publicationObserver,
             SiteHistoryPolicy historyPolicy,
             SiteArchivePolicy archivePolicy,
-            SiteOperationObserver operationObserver
+            SiteOperationObserver operationObserver,
+            SiteDatasetPlan plan
     ) {
+        // Checked here, and in this order, because the stages below are no longer the first thing
+        // that looks at these three: the assembly stage used to be, and a null argument has to keep
+        // reporting what it always reported.
+        Objects.requireNonNull(site, "site cannot be null");
+        Objects.requireNonNull(timeStep, "timeStep cannot be null");
+        Objects.requireNonNull(seedPolicy, "seedPolicy cannot be null");
         Objects.requireNonNull(publicationObserver, "publicationObserver cannot be null");
         Objects.requireNonNull(operationObserver, "operationObserver cannot be null");
         Objects.requireNonNull(historyPolicy, "historyPolicy cannot be null");
         Objects.requireNonNull(archivePolicy, "archivePolicy cannot be null");
-        Map<RoomCode, RoomSimulationSession> assembled = sessionFactory.create(site, timeStep, seedPolicy);
+        // The declaration the run actually assembles: with a plan, the same rooms carrying their
+        // effective modes. The argument is never modified, and from here on this is the site.
+        if (plan != null && !plan.step().equals(timeStep))
+            throw new IllegalArgumentException("the run's grid advances by " + plan.step()
+                    + " and its rooms advance by " + timeStep + "; a site has one common step");
+        DatacenterSiteDefinition effective = plan == null ? site : plan.effectiveSite(site);
+        // The models are built once and handed to both halves of the preparation, so the
+        // installation the observations were checked against is the one the rooms will advance.
+        Map<RoomCode, Datacenter> models = new DatacenterSiteFactory().create(effective);
+        SiteDatasetImport imported = plan == null ? null
+                : new SiteDatasetImporter().importAll(plan, effective, models);
+        Map<RoomCode, RoomSimulationSession> assembled =
+                sessionFactory.create(effective, timeStep, seedPolicy, imported, models);
         SimulationTick origin = new SimulationTick(0L, Duration.ZERO, timeStep);
-        requireConsistentAssembly(site, assembled, origin);
+        requireConsistentAssembly(effective, assembled, origin);
+        // The whole interval, before a single session is published as this object's own. A run
+        // whose data cannot reach every point it names produces no coordinator at all.
+        SiteDatasetCoverage prepared = imported == null ? null
+                : SiteDatasetCoverage.of(imported, models);
+        if (prepared != null) prepared.requireAll();
         this.publicationObserver = publicationObserver;
         this.operationObserver = operationObserver;
         this.historyPolicy = historyPolicy;
         this.archivePolicy = archivePolicy;
         this.sessions = assembled;
-        this.site = site;
+        this.declaredSite = site;
+        this.site = effective;
         this.timeStep = timeStep;
         this.seedPolicy = seedPolicy;
         this.sessionFactory = sessionFactory;
+        this.plan = plan;
+        this.datasets = imported;
+        this.coverage = prepared;
         this.published = Publication.atOrigin(origin);
-        this.identity = SiteSeriesIdentity.of(site, timeStep);
+        this.identity = SiteSeriesIdentity.of(effective, timeStep);
         this.history = new SiteHistoryStore(identity, historyPolicy);
         this.archive = openArchive(identity);
         this.state = State.READY;
@@ -567,7 +734,8 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
 
     private SiteDurableArchive openArchive(SiteSeriesIdentity names) {
         return new SiteDurableArchive(
-                new SiteArchiveWriter(site, names, seedPolicy, archivePolicy),
+                new SiteArchiveWriter(declaredSite, site, names, seedPolicy, archivePolicy,
+                        datasets),
                 SiteDurableArchive.DEFAULT_QUEUE_CAPACITY);
     }
 
@@ -757,6 +925,123 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
      *
      * @return an immutable list of room codes in declaration order
      */
+    /**
+     * How this run is driven, when it replays recorded observations.
+     *
+     * @return the plan of this run, or empty for a site that generates everything
+     */
+    Optional<SiteDatasetPlan> plan() {
+        return Optional.ofNullable(plan);
+    }
+
+    /**
+     * The observations this run was prepared from, read once and kept as values.
+     *
+     * @return the imported datasets, or empty for a site that generates everything
+     */
+    Optional<SiteDatasetImport> datasets() {
+        return Optional.ofNullable(datasets);
+    }
+
+    /**
+     * Whether this run has confirmed every point its plan names.
+     *
+     * <p>Reading it changes nothing and it may be asked as often as one likes: once a plan is
+     * finished the answer stays {@code true} until a {@link #restart()} opens a new run. A site
+     * with no plan is never finished, because nothing bounds how far it may be advanced.
+     *
+     * @return {@code true} when the plan is complete and {@link #step()} would refuse
+     */
+    boolean planCompleted() {
+        return plan != null && published.tick().index() >= plan.points();
+    }
+
+    /**
+     * What one server was observed to be, given and made of, at one confirmed tick.
+     *
+     * <p>Derived on demand from two things this site already holds: the observations it imported,
+     * which never change, and the snapshot that tick published, which is the only record of what
+     * the simulation made of them. Nothing is stored for it and no series is duplicated anywhere.
+     *
+     * <p>Empty, rather than invented, whenever there is nothing to answer with:
+     * <ul>
+     *   <li>the run replays nothing, or replays other rooms than this one;</li>
+     *   <li>the tick was never confirmed - including a tick an attempt failed on, whose results
+     *       were never published and never will be;</li>
+     *   <li>the tick is confirmed but its whole snapshot has already left the history's full
+     *       window, which is what bounds how far back a trace can reach;</li>
+     *   <li>that room does not install that server.</li>
+     * </ul>
+     *
+     * <p>Reading is pure: it advances nothing, consumes no observation and changes no window.
+     *
+     * @param room the room to look in
+     * @param server the installed server, by its local identity
+     * @param tickIndex the confirmed tick to look at
+     * @return what that server was given and produced, or empty
+     *
+     * @throws NullPointerException if {@code room} or {@code server} is {@code null}
+     */
+    Optional<SiteDatasetTrace> trace(RoomCode room, ServerLocation server, long tickIndex) {
+        Objects.requireNonNull(room, "room cannot be null");
+        Objects.requireNonNull(server, "server cannot be null");
+        if (datasets == null || tickIndex < 1) return Optional.empty();
+        Optional<RoomDatasetImport> observations = datasets.of(room);
+        if (observations.isEmpty()) return Optional.empty();
+        if (tickIndex > datasets.plan().points()) return Optional.empty();
+        Optional<DatacenterSiteSnapshot> published = history.findSnapshot(tickIndex);
+        if (published.isEmpty()) return Optional.empty();
+        Optional<DatacenterSimulationStepSnapshot> captured = published.orElseThrow().findRoom(room);
+        if (captured.isEmpty()) return Optional.empty();
+        Optional<ServerEnergySnapshot> result = captured.orElseThrow().energySnapshot().servers()
+                .stream()
+                .filter(entry -> server.equals(new ServerLocation(entry.column(), entry.rackCode(),
+                        entry.slot())))
+                .findFirst();
+        if (result.isEmpty()) return Optional.empty();
+
+        RoomDatasetImport source = observations.orElseThrow();
+        java.time.Instant requested = datasets.plan().queryAt((int) tickIndex);
+        com.cpz.sim.datacenter.dataset.DatasetRow observation =
+                source.replay().observationAt(server, requested);
+        // Eligible is not the same as taken: an offline server keeps its observation and consumes
+        // nothing, which is exactly the distinction this absence carries.
+        boolean consumed = result.orElseThrow().status() != HardwareStatus.OFFLINE;
+        Double value = observation.number(source.authoritativeMetric());
+        return Optional.of(new SiteDatasetTrace(room, server, tickIndex, requested,
+                java.time.Instant.parse(observation.text("timestampUtc")),
+                source.authoritativeMetric(), observation,
+                consumed && value != null ? OptionalDouble.of(value) : OptionalDouble.empty(),
+                result.orElseThrow().status(), result.orElseThrow().utilization(),
+                result.orElseThrow().currentPowerWatts()));
+    }
+
+    /**
+     * The configuration this site was given, whole and unmodified.
+     *
+     * <p>A replay plan may have substituted the mode of a room; this still carries the mode that
+     * room declares. What the rooms actually ran with is {@link #effectiveMode(RoomCode)}, and the
+     * two are recorded separately in the run configuration for the same reason.
+     *
+     * @return the declaration, never the effective copy
+     */
+    DatacenterSiteDefinition declaredSite() {
+        return declaredSite;
+    }
+
+    /**
+     * The mode one room is actually advancing with.
+     *
+     * @param room the room to read
+     * @return its effective mode, or empty when the site does not declare that room
+     *
+     * @throws NullPointerException if {@code room} is {@code null}
+     */
+    Optional<DatacenterDataInputMode> effectiveMode(RoomCode room) {
+        Objects.requireNonNull(room, "room cannot be null");
+        return site.findRoom(room).map(scoped -> scoped.definition().dataInputMode());
+    }
+
     List<RoomCode> roomCodes() {
         return roomCodesOf(sessions);
     }
@@ -1261,6 +1546,14 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
                     + " last confirmed global tick " + published.tick().index());
         if (closed)
             throw new IllegalStateException("the site is closed and cannot advance");
+        // Normal end. A run that has confirmed every point its plan names is finished, and asking
+        // it for one more is rejected here: before the guard is taken, before a target is computed
+        // and before anything is touched. It is not an attempt, so the state stays ACTIVE, the
+        // published pair stays exactly as the last confirmation left it, and no diagnosis is
+        // written. Asking again changes nothing again.
+        if (plan != null && published.tick().index() >= plan.points())
+            throw new IllegalStateException("the run replays " + plan.points() + " points and has"
+                    + " confirmed all of them; it cannot advance past the end of its plan");
         StepAttempt attempt = new StepAttempt();
         advancing = true;
         try {
@@ -1277,6 +1570,15 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
             SimulationTick target = attempt.targetComputed(nextTick());
             requireRoomsAt(sessions, published.tick(),
                     "is not at the last confirmed global tick", attempt);
+            // The second barrier, and the last thing before the first engine of the tick. Every
+            // replayed room is asked whether it can answer this tick's instant, all of them before
+            // any of them runs, so an unusable observation in the last room stops the first one
+            // from advancing. It selects and discards: no synthetic source is consumed, no
+            // generator moves and no clock is touched.
+            if (coverage != null) {
+                attempt.checkingDatasets();
+                coverage.require((int) target.index());
+            }
             advanceRooms(target, attempt);
             return confirm(prepare(target, attempt));
         } catch (RuntimeException exception) {
@@ -1370,16 +1672,27 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
             State previous = state;
             SimulationTick origin = new SimulationTick(0L, Duration.ZERO, timeStep);
             Map<RoomCode, RoomSimulationSession> candidate;
+            Map<RoomCode, Datacenter> rebuiltModels;
             try {
                 publicationObserver.beforeRestartStage(SiteRestartFailurePhase.ASSEMBLY);
-                candidate = sessionFactory.create(site, timeStep, seedPolicy);
+                // The definition and the observations are the whole basis of a rebuild. The
+                // workbooks are not reopened: `datasets` holds what was read when this site was
+                // built, so a run restarts the same even if its files are long gone.
+                rebuiltModels = new DatacenterSiteFactory().create(site);
+                candidate = sessionFactory.create(site, timeStep, seedPolicy, datasets, rebuiltModels);
             } catch (RuntimeException exception) {
                 throw restartFailed(SiteRestartFailurePhase.ASSEMBLY, previous, exception);
             }
             Publication restarted;
+            SiteDatasetCoverage recovered;
             try {
                 publicationObserver.beforeRestartStage(SiteRestartFailurePhase.VERIFICATION);
                 requireConsistentAssembly(site, candidate, origin);
+                // Bound to the rooms this rebuild just installed, and required to reach the whole
+                // grid again before the candidate is adopted.
+                recovered = datasets == null ? null
+                        : SiteDatasetCoverage.of(datasets, rebuiltModels);
+                if (recovered != null) recovered.requireAll();
                 restarted = Publication.atOrigin(origin);
             } catch (RuntimeException exception) {
                 throw restartFailed(SiteRestartFailurePhase.VERIFICATION, previous, exception);
@@ -1414,6 +1727,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
             // replaced and not the others. Nothing of the old set, the old publication or the old
             // history is kept.
             sessions = candidate;
+            coverage = recovered;
             published = restarted;
             identity = reopenedIdentity;
             history = reopened;
@@ -1878,6 +2192,10 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
             this.room = null;
         }
 
+        void checkingDatasets() {
+            this.phase = SiteStepFailurePhase.DATASET_PRECHECK;
+        }
+
         void checkingArchive() {
             this.phase = SiteStepFailurePhase.ARCHIVE_BARRIER;
             this.room = null;
@@ -1919,6 +2237,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
                 RuntimeException cause) {
             boolean beforeAnyRoomRan = phase == SiteStepFailurePhase.TARGET_PREPARATION
                     || phase == SiteStepFailurePhase.ROOM_READINESS_CHECK
+                    || phase == SiteStepFailurePhase.DATASET_PRECHECK
                     || phase == SiteStepFailurePhase.ARCHIVE_BARRIER;
             List<RoomCode> completedRooms;
             List<RoomCode> pendingRooms;

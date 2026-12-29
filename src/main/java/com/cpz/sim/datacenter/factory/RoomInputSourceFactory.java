@@ -22,6 +22,15 @@ import java.util.Objects;
  * coordinate, so sharing one would not corrupt state, but it would make two rooms consume the same
  * series by accident; a seed per room keeps that explicit. This factory holds no mutable state.
  *
+ * <h2>Recorded inputs</h2>
+ * <p>A room whose run replays a workbook takes its authoritative input from
+ * {@link #create(RoomScopedDatacenterDefinition, RoomDatasetImport, SiteDatasetPlan)} instead. That
+ * source is a lookup in an immutable series, so no seed, no generator and none of the parameters
+ * below take any part in it: a recorded fraction reaches the model exactly as it was recorded, with
+ * no workload factor, no noise and no role multiplier applied on top. The two paths never mix
+ * inside one room, and which one a room takes is decided by its plan and by nothing else - never
+ * by whether a file happens to be there.
+ *
  * <h2>Per mode</h2>
  * <ul>
  *   <li>{@code UTILIZATION_DRIVEN}: a {@link NoiseWorkloadSource} wrapped once in a
@@ -98,6 +107,38 @@ final class RoomInputSourceFactory {
                     new PowerInputSourceFactory().create(definition, datacenter, noise(seed), POWER_SPEED,
                             MIN_DYNAMIC_POWER_RATIO, MAX_DYNAMIC_POWER_RATIO));
             case TEMPERATURE_DRIVEN -> new RoomInputSources(null, null);
+        };
+    }
+
+    /**
+     * Builds the recorded source of a room whose run replays a workbook.
+     *
+     * <p>No seed is involved and nothing is generated: the effective mode decides which of the two
+     * interfaces is wired in, and the other stays {@code null}, exactly as it does for a generated
+     * room. {@code TEMPERATURE_DRIVEN} cannot reach here, because
+     * {@link ReplayRoomSource} refuses it when the run is written.
+     *
+     * @param room validated room, which supplies the effective definition
+     * @param imported the verified observations of that room
+     * @param plan the run whose grid decides which instant each tick asks for
+     * @return the single source the effective mode requires
+     *
+     * @throws NullPointerException if any argument is {@code null}
+     * @throws IllegalArgumentException if the effective mode is {@code TEMPERATURE_DRIVEN}, which
+     *         no server replay can drive
+     */
+    RoomInputSources create(RoomScopedDatacenterDefinition room, RoomDatasetImport imported,
+            SiteDatasetPlan plan) {
+        Objects.requireNonNull(room, "room cannot be null");
+        Objects.requireNonNull(imported, "imported cannot be null");
+        Objects.requireNonNull(plan, "plan cannot be null");
+        ReplayRoomInputSource source = new ReplayRoomInputSource(imported, plan);
+        return switch (room.definition().dataInputMode()) {
+            case UTILIZATION_DRIVEN -> new RoomInputSources(source, null);
+            case POWER_DRIVEN -> new RoomInputSources(null, source);
+            case TEMPERATURE_DRIVEN -> throw new IllegalArgumentException("room '"
+                    + room.roomCode().value() + "' replays ServerSamples, which cannot drive"
+                    + " TEMPERATURE_DRIVEN");
         };
     }
 

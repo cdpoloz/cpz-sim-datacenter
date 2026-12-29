@@ -204,6 +204,8 @@ are internal to the package.
 
 - [Multi-room site history](site-history.md) - the two windows, the archive and the queries an
   order becomes visible through.
+- [Multi-room replay](site-replay.md) - what these orders mean on a run driven by recorded
+  observations: an order never turns an observation into a consumed input.
 - [Architecture](architecture.md) - the tick, the systems and the snapshot ownership rules.
 - [Thermal protection](thermal-protection.md) - the shutdown, throttle and restart conditions these
   orders respect.

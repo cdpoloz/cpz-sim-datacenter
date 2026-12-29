@@ -145,6 +145,11 @@ simulation systems and do not advance the simulation.
 `DatacenterDataInputMode` names the authoritative input variable for the
 simulation pipeline.
 
+Whichever mode a room runs in, its authoritative source is either generated from
+a seed or read from a recorded workbook. The modes below describe what the source
+*is for*; where one comes from is a property of the run, not of the mode, and is
+described in [Multi-room replay](site-replay.md).
+
 ### UTILIZATION_DRIVEN
 
 `UTILIZATION_DRIVEN` is the original and default pipeline.

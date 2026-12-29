@@ -155,10 +155,16 @@ Beside the units, written once per run before the first of them:
 
 Its first line names the format, its version and the SHA-256 of everything after it, so a document
 that was truncated or edited is refused rather than used. Its body holds the run id, the step, the
-period length, every room's effective seed and the **whole site declaration**, written in the shape
-`JsonDatacenterConfigLoader.loadSite` already reads - recovering a run means handing that member to
-the loader. Nothing in it records a path: a site built in code is preserved exactly like one loaded
-from a file, and a file that existed may not exist later.
+period length, every room's effective seed and the **whole site declaration as it was given**,
+written in the shape `JsonDatacenterConfigLoader.loadSite` already reads - recovering a run means
+handing that member to the loader. Nothing in it records a path: a site built in code is preserved
+exactly like one loaded from a file, and a file that existed may not exist later.
+
+A run driven by recorded observations adds two things beside the declaration: what each room
+actually ran with, and which datasets drove it. Both are described in
+[Multi-room replay](site-replay.md#what-a-replaying-run-writes-down), which owns that topic. The
+document is at version `3`; versions `1` and `2` are still read, and what an older version did not
+record comes back absent rather than guessed.
 
 It is published atomically and never overwritten, by the same rule units follow. A unit on disk
 with no record of how its run was set up is a unit nobody can reproduce, so **nothing of a run is
@@ -349,4 +355,6 @@ machine the simulation runs on.
 - [Energy Snapshot](energy-snapshot.md) - what the energy figures mean.
 - [Targeted operations on a multi-room site](site-operations.md) - how one entity of one room is
   intervened in between two ticks, and how that becomes visible here.
+- [Multi-room replay](site-replay.md) - how a run driven by recorded observations is prepared, and
+  what it adds to the run configuration this archive writes.
 - [JSON Configuration](configuration.md#multi-room-sites) - how a site is declared.

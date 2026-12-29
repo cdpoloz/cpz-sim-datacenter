@@ -6,6 +6,10 @@ series through the existing utilization/power source interfaces. This is the
 first dataset import/replay stage; it does not change thermal calculations or
 the UI and does not interpret arbitrary client spreadsheet layouts.
 
+One room at a time. Driving a whole **site** from one workbook per room, on a common grid, is a
+separate topic with its own document: [Multi-room replay](site-replay.md). This guide keeps the
+workbook format, its rules and the single-room electrical replay session.
+
 ## Two separate contracts
 
 - [Installation configuration](templates/README.md): inventory, physical layout,
@@ -166,6 +170,9 @@ or mark the data VALID merely to bypass validation.
   must refer to the same configuration instance/version used by the simulation.
 - No direct client-specific converter, configuration-workbook converter, measured
   multi-input runtime mode, energy-counter import or UI wiring is introduced here.
+- This session drives **one** room and installs no cooling, rack cooling, coupled room air or
+  health. A site whose rooms declare any of those is replayed through
+  [Multi-room replay](site-replay.md), which keeps the complete composition of every room.
 - The library has no automatic disk writes or remote communication on import.
 
 When updating the dataset schema, update `DatasetSchema`, validation tests,
