@@ -131,10 +131,27 @@ only when it was `null`, when the order takes no target of that kind, or when th
 entity at all.
 
 A site cannot accept work when it is `FAILED`, when it is closed, while it is advancing, while it is
-being restarted and while it is in the execution phase of another order. Those are refused before
-the room is even looked up, so an unusable site never reveals whether the room exists — it reports
-the arguments it was given and a reason that says it did not consult them. A refusal is
-**not an attempt**: it records no diagnosis, releases no guard and never puts a site into `FAILED`.
+being restarted, while it is in the execution phase of another order, and **once its replay plan has
+finished**. Those are refused before the room is even looked up, so an unusable site never reveals
+whether the room exists — it reports the arguments it was given and a reason that says it did not
+consult them. A refusal is **not an attempt**: it records no diagnosis, releases no guard and never
+puts a site into `FAILED`.
+
+### The end of a plan
+
+A run whose plan is complete is still `ACTIVE`, open and healthy. There is no fourth state. What it
+will never do again is confirm a tick — and an order becomes visible in the **next** confirmed tick
+and never earlier. Carrying one out anyway would change an entity on a site whose published pair can
+no longer move, leaving it in a state no capture ever recorded and no query can report.
+
+So all five orders are refused there, with the same `SITE_NOT_OPERABLE` the other guards use,
+before the room and the entity are looked up. An order naming a room the site does not declare
+comes back with that reason rather than with `UNKNOWN_ROOM`, because the site never looked.
+
+Only orders are blocked. Queries, `close()`, `retryArchive()` and `restart()` all go on working,
+and a `restart()` opens a run that accepts orders again from its origin. A site with **no** plan is
+never finished, so none of this reaches the purely generated route. See
+[Multi-room replay](site-replay.md#advancing-and-the-end).
 
 What a failure leaves untouched is as much part of the contract as what it stops: the last confirmed
 tick, the snapshot published with it, the history of the run and the durable archive stay exactly as

@@ -118,10 +118,11 @@ enum SiteOperationReason {
     /**
      * The site cannot accept any targeted operation in its current condition.
      *
-     * <p>It is the reason of the common guards: a failed site, a closed one, and one that is in the
-     * middle of an advance or of a rebuild. It is about the site, not about the request, so it is
-     * reported before the room is even looked up and it tells a caller nothing about whether the
-     * entity it named exists.
+     * <p>It is the reason of the common guards: a failed site, a closed one, one that is in the
+     * middle of an advance, of a rebuild or of another order, and one whose replay plan has
+     * finished — an order becomes visible in the next confirmed tick, and a finished run has none.
+     * It is about the site, not about the request, so it is reported before the room is even looked
+     * up and it tells a caller nothing about whether the entity it named exists.
      */
     SITE_NOT_OPERABLE
 }

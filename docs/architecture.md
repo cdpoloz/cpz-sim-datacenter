@@ -545,3 +545,31 @@ Health evaluation remains a separate projection with its original thresholds;
 `ServerHealthSnapshot.thermalProtectionState()` carries the new operating state.
 See [Thermal protection](thermal-protection.md) for timing resolution, recovery
 ownership, telemetry semantics and configuration.
+
+
+## The published surface, and what is internal
+
+Two different things live in `com.cpz.sim.datacenter.factory`, and they are governed by different
+rules.
+
+**Public API** is what a consumer outside the package compiles and links against: the loaders,
+`DatacenterFactory`, the model, the systems, the snapshots, `DatacenterSimulationComposition` and
+the single-room `DatasetReplaySession`. A change to any of those signatures is a source or binary
+break for every consumer, and is treated as one.
+
+**Internal** is everything the multi-room work added — `DatacenterSiteCoordinator`, its history,
+its archive, its targeted operations and its replay plan — all of it package-private. None of it
+appears in the library's published signatures, so none of it can break a consumer outside the
+package, and the three documents that own those topics say so at the top of each page.
+
+The distinction is worth stating because it decides what a change costs. A rule that governs when a
+finished replay run accepts a targeted order, for example, changes behaviour that no consumer
+outside the package can reach at all.
+
+**How this is checked, rather than asserted.** Comparing two revisions means dumping every
+signature, constructor, descriptor and visibility of every compiled class of each one and diffing
+the two dumps; a consumer compiled against one revision is then run, **without recompiling**,
+against the classes of the other, in both directions. That is a local, reproducible procedure, and
+a revision that claims compatibility should have been through it. It is not the same as saying that
+the public types were not edited, because a widened parameter, a narrowed return or a changed
+visibility can all pass a reading and fail a link.

@@ -1332,7 +1332,7 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
      * Requires the site to be standing still and able to accept a targeted operation.
      *
      * <p>A targeted operation applies <b>between</b> two ticks, synchronously, on the thread that owns
-     * the site. Four conditions make that impossible, and all four are refused before the request is
+     * the site. Six conditions make that impossible, and all six are refused before the request is
      * looked at any further:
      * <ul>
      *   <li>the site is {@code FAILED}: it is stopped until a restart rebuilds it, and changing an
@@ -1347,12 +1347,22 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
      *       or to one that is about to replace it, and neither is the site the caller meant;</li>
      *   <li>the site is in the execution phase of another targeted operation, which is where a
      *       {@link SiteOperationObserver} runs: a second change started from there would be made
-     *       from inside the first, and a failure could no longer say which one was under way.</li>
+     *       from inside the first, and a failure could no longer say which one was under way;</li>
+     *   <li>the site has {@linkplain #planCompleted() finished its plan}: an order becomes visible
+     *       in the <b>next</b> confirmed tick and never earlier, and a finished run has no next
+     *       tick. Carrying the change out anyway would leave the entity in a state no capture ever
+     *       recorded and no query can report, on a site whose published pair can no longer move.</li>
      * </ul>
      *
      * <p>{@code READY} and {@code ACTIVE} both accept, including before the very first tick: a site
      * standing at the origin is at rest, and an order given there simply takes effect on tick
      * {@code 1}. Waiting for a step to have happened would make the first tick impossible to prepare.
+     *
+     * <p>A finished plan is <b>not</b> a fourth state. The site stays {@code ACTIVE}, open and
+     * healthy, and goes on answering every query, closing, retrying its archive and restarting; a
+     * {@link #restart()} opens a run that accepts orders again. What ends is only the possibility of
+     * a further tick, and with it the possibility of an order having any effect. A site with no plan
+     * is never finished, so none of this applies to the purely generated route.
      *
      * <p>A refusal here is <b>not an attempt</b>. It releases no guard, replaces no diagnosis, leaves
      * the state, the confirmed tick, the published snapshot and the history exactly as they were, and
@@ -1370,7 +1380,8 @@ final class DatacenterSiteCoordinator implements AutoCloseable {
      * @throws SiteOperationRejectedException if the site cannot accept a targeted operation now
      */
     private void requireOperable(SiteOperationRequest request) {
-        if (state == State.FAILED || closed || advancing || restarting || operating)
+        if (state == State.FAILED || closed || advancing || restarting || operating
+                || planCompleted())
             throw request.reject(SiteOperationReason.SITE_NOT_OPERABLE);
     }
 

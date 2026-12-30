@@ -30,13 +30,13 @@ SiteDatasetPlan plan = SiteDatasetPlan.of(
         Duration.ofSeconds(1),                   // Δ, the step the whole site advances with
         List.of(
                 new SiteDatasetPlan.RoomEntry(new RoomCode("ROOM-01"),
-                        new RoomDatasetSource.Replay(
+                        new ReplayRoomSource(
                                 DatacenterDataInputMode.UTILIZATION_DRIVEN,
                                 Path.of("ROOM-01.xlsx"),
                                 new RoomDatasetBinding("MS08-ROOM-01", "CPZ-MS08", "v1", "P01"),
                                 Duration.ofSeconds(3))),
                 new SiteDatasetPlan.RoomEntry(new RoomCode("ROOM-02"),
-                        new RoomDatasetSource.Synthetic(
+                        new SyntheticRoomSource(
                                 DatacenterDataInputMode.POWER_DRIVEN))));
 
 DatacenterSiteCoordinator site =
@@ -60,8 +60,13 @@ that quietly falls back to the generator.
 
 | | admits | what it needs |
 | --- | --- | --- |
-| `Synthetic(mode)` | all three modes | nothing; the seeded generators are built as always |
-| `Replay(mode, workbook, binding, maximumHold)` | `UTILIZATION_DRIVEN`, `POWER_DRIVEN` | one normalised `0.1-proposed` workbook per room |
+| `SyntheticRoomSource(mode)` | all three modes | nothing; the seeded generators are built as always |
+| `ReplayRoomSource(mode, workbook, binding, maximumHold)` | `UTILIZATION_DRIVEN`, `POWER_DRIVEN` | one normalised `0.1-proposed` workbook per room |
+
+The two are **top-level** types rather than records nested in `RoomDatasetSource`, and the reason
+is the one D14 cares about: a record nested in an interface is implicitly `public`, so writing them
+that way would have added two public types to the published surface. As top-level types in the same
+package they stay package-private and the surface does not move.
 
 Replay is replay of `ServerSamples` and of nothing else. `TEMPERATURE_DRIVEN` is refused when the
 source is written, and rack-level power replay is refused too: a `POWER_DRIVEN` replay over a room
@@ -158,6 +163,15 @@ After `N` confirmations the run is finished. `planCompleted()` says so, and `ste
 published tick and snapshot stay exactly as the last confirmation left them, no diagnosis is
 written, and asking again changes nothing again. Reading — a snapshot, a history page, a trace —
 never advances anything either.
+
+**A finished run refuses targeted orders too.** An order becomes visible in the next confirmed
+tick and never earlier, and a finished run has no next tick, so carrying one out would leave the
+entity in a state no capture ever recorded and no query can report. All five orders are therefore
+refused, before the room or the entity is looked up, with the reason the other guards already use —
+see [Targeted operations](site-operations.md#errors-refused-or-failed-after-it-began). Nothing else
+is blocked: queries, `close()`, `retryArchive()` and `restart()` all go on working, and a restart
+opens a run that accepts orders again. A site with no plan is never finished, so none of this
+applies to the purely generated route.
 
 The three states of a site are unchanged: `READY`, `ACTIVE`, `FAILED`. An invalid preparation
 produces no site, a failed advance leaves the site `FAILED` with its last confirmed pair intact, and
