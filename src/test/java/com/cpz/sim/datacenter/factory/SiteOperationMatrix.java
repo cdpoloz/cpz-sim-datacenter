@@ -56,9 +56,10 @@ record SiteOperationMatrix(
     }
 
     private static SiteOperationMatrix serverOrder(String name, SiteOperationKind kind,
-            boolean acceptedWhenHealthy, BiConsumer<DatacenterSiteCoordinator, RoomCode> invoke,
+            ServerLocation server, boolean acceptedWhenHealthy,
+            BiConsumer<DatacenterSiteCoordinator, RoomCode> invoke,
             BiConsumer<DatacenterSiteCoordinator, RoomCode> withoutEntity) {
-        return new SiteOperationMatrix(name, kind, Optional.empty(), Optional.of(SERVER),
+        return new SiteOperationMatrix(name, kind, Optional.empty(), Optional.of(server),
                 acceptedWhenHealthy, invoke, withoutEntity);
     }
 
@@ -70,6 +71,29 @@ record SiteOperationMatrix(
      * one is listed for the guard rules and excluded from the rules about orders being accepted.
      */
     static List<SiteOperationMatrix> all() {
+        return all(ROOM_UNIT, RACK_UNIT, SERVER);
+    }
+
+    /**
+     * The same seven orders against entities of another room.
+     *
+     * <p>The guards of MS07 and the end-of-plan guard of MS09 are rules about <b>every</b> order,
+     * and a run driven by a plan is a smaller site than the example one. Taking the codes as
+     * arguments lets one list of orders serve both, so a later order cannot escape a rule by being
+     * exercised on only one of them.
+     *
+     * @param roomUnitCode a room cooling unit the target room declares
+     * @param rackUnitCode a dedicated rack cooling unit the target room declares
+     * @param server a position the target room installs
+     * @return the seven invocations of the five orders
+     */
+    static List<SiteOperationMatrix> all(String roomUnitCode, String rackUnitCode,
+            ServerLocation server) {
+        return allOf(roomUnitCode, rackUnitCode, server);
+    }
+
+    private static List<SiteOperationMatrix> allOf(String ROOM_UNIT, String RACK_UNIT,
+            ServerLocation SERVER) {
         return List.of(
                 unitOrder("room cooling, enable", SiteOperationKind.ROOM_COOLING_ENABLE,
                         ROOM_UNIT, false, true),
@@ -79,14 +103,14 @@ record SiteOperationMatrix(
                         RACK_UNIT, true, true),
                 unitOrder("rack cooling, disable", SiteOperationKind.RACK_COOLING_DISABLE,
                         RACK_UNIT, true, false),
-                serverOrder("server power off", SiteOperationKind.SERVER_POWER_OFF, true,
+                serverOrder("server power off", SiteOperationKind.SERVER_POWER_OFF, SERVER, true,
                         (site, room) -> site.powerOffServer(room, SERVER),
                         (site, room) -> site.powerOffServer(room, null)),
-                serverOrder("server power on", SiteOperationKind.SERVER_POWER_ON, true,
+                serverOrder("server power on", SiteOperationKind.SERVER_POWER_ON, SERVER, true,
                         (site, room) -> site.powerOnServer(room, SERVER),
                         (site, room) -> site.powerOnServer(room, null)),
                 serverOrder("server thermal restart request",
-                        SiteOperationKind.SERVER_THERMAL_RESTART_REQUEST, false,
+                        SiteOperationKind.SERVER_THERMAL_RESTART_REQUEST, SERVER, false,
                         (site, room) -> site.requestServerThermalRestart(room, SERVER),
                         (site, room) -> site.requestServerThermalRestart(room, null)));
     }
@@ -94,6 +118,13 @@ record SiteOperationMatrix(
     /** The orders that a site at rest carries out rather than refusing. */
     static List<SiteOperationMatrix> accepted() {
         return all().stream().filter(SiteOperationMatrix::acceptedWhenHealthy).toList();
+    }
+
+    /** The orders a site at rest carries out, against entities of another room. */
+    static List<SiteOperationMatrix> accepted(String roomUnitCode, String rackUnitCode,
+            ServerLocation server) {
+        return all(roomUnitCode, rackUnitCode, server).stream()
+                .filter(SiteOperationMatrix::acceptedWhenHealthy).toList();
     }
 
     void run(DatacenterSiteCoordinator site, RoomCode room) {

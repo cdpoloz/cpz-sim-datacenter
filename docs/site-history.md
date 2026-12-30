@@ -293,6 +293,14 @@ files.
 queued and not yet written is gone if the JVM stops. What is promised is that whatever is on disk
 is a whole unit, and that the owner can always find out how far that goes.
 
+Nor is a tick durable merely because it has been confirmed. `lastCompletedTick()` and
+`lastDurableTickIndex()` answer two different questions, and the second waits for the period the
+tick belongs to to have closed and gone down: a run stopped part-way through a period has its last
+ticks confirmed and **not** durable, and draining the queue does not change that. The period is a
+span of **simulated** time, decided by the engine's `step · tick`, so a run driven by recorded
+observations maps its ticks to periods by that clock and never by the UTC instant its grid asked
+for — the two differ as soon as the grid does not start on a period boundary.
+
 ### Reading it back
 
 `SiteArchiveReader` lists runs, rooms and periods, reads and verifies a unit - magic, version,
@@ -345,6 +353,15 @@ The figures above come from the MS06a audit and are orders of magnitude, not acc
 about 360 bytes per installed server for a full publication, a reduced row that does not depend on
 the server count, and a year of five rooms in the region of a gigabyte. Pick the windows for the
 machine the simulation runs on.
+
+A later measurement of the generated route is consistent with them, and is quoted here as an
+**observation of one machine** rather than as a capacity this library promises: a run of three
+rooms and twelve installed servers, advanced 525 601 ticks with the default windows, held its
+525 600 reduced points in about 556 MiB of live heap — in the region of 370 bytes per room per
+point — and released all of it on `restart()`. Retention cost memory and not time there: the same
+run under windows from `60/525 600` down to `1/1` kept its median tick within three per cent while
+the live heap went from 8.1 MiB to 4.1 MiB, which is what "a bound, not an allocation" means in
+practice. Measure your own shape before sizing a window from these.
 
 ## See also
 

@@ -164,6 +164,24 @@ Run tests:
 mvn clean test
 ```
 
+### What the ordinary suite covers, and what it deliberately does not
+
+`mvn test` is **self-contained**: every test builds the resources it needs in memory or in a
+temporary directory JUnit removes, and none of them reads the network, a path of the machine or
+anything outside the repository. A normalised customer workbook, when a test needs a real one, is
+written from the project's own blank template in `docs/templates/`.
+
+Heavy runs are kept **out** of it on purpose, so that `mvn test` stays something anyone can run on
+any machine in a couple of minutes:
+
+- advancing a plan to its thousand-point bound, or the generated route past a year of ticks;
+- measuring throughput, latency percentiles or retained memory.
+
+Those are driven by separate harnesses that carry no `@Test`, so Surefire compiles them and never
+runs them. `LargeSiteScenario` is the parameterised shape they build: rooms, columns, racks, slots,
+sampling cadence and the number of points are independent arguments, so a measurement can move one
+dimension and leave the rest alone. Nothing in production has a switch added for it.
+
 Install the library in the local Maven repository:
 
 ```bash
