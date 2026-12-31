@@ -8,19 +8,21 @@ energy on its own.
 
 ```xml
 <dependency>
-    <groupId>com.cpz.sim.datacenter</groupId>
+    <groupId>io.github.cdpoloz</groupId>
     <artifactId>cpz-sim-datacenter</artifactId>
-    <version>0.1.0-alpha.1</version>
+    <version>0.1.0-SNAPSHOT</version>
 </dependency>
 ```
 
 These coordinates are the ones declared by the backend `pom.xml`. The group is
-`com.cpz.sim.datacenter`, not `com.cpz.sim`.
+`io.github.cdpoloz`, shared with the other CPZ libraries. Earlier revisions used
+`com.cpz.sim` and later `com.cpz.sim.datacenter`; neither matches any artifact this
+project produces now.
 
 Resolving that dependency brings in, transitively:
 
-- `com.cpz.sim.foundation:cpz-sim-foundation:0.1.0-alpha.1`
-- `io.github.cdpoloz:cpz-utils:0.2.4`
+- `io.github.cdpoloz:cpz-sim-foundation:0.1.0-SNAPSHOT`
+- `io.github.cdpoloz:cpz-utils:0.2.5`
 - `com.fasterxml.jackson.core:jackson-databind:2.21.4`
 - `org.apache.poi:poi-ooxml:6.0.0`, with its own `compile` dependencies
 
@@ -47,7 +49,7 @@ mvn clean install
 ```
 
 The coordinates stay the same across revisions, so an existing local repository
-may already hold an older build of `cpz-sim-datacenter:0.1.0-alpha.1`, or an
+may already hold an older build of `cpz-sim-datacenter:0.1.0-SNAPSHOT`, or an
 artifact installed under a former group. Reinstall the revision you intend to
 consume and check what actually resolves:
 
