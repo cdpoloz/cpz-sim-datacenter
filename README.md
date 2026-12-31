@@ -23,16 +23,16 @@ the final `0.1.0` release.
 Current version:
 
 ```xml
-<groupId>com.cpz.sim.datacenter</groupId>
+<groupId>io.github.cdpoloz</groupId>
 <artifactId>cpz-sim-datacenter</artifactId>
-<version>0.1.0-alpha.1</version>
+<version>0.1.0-SNAPSHOT</version>
 ```
 
 These are the coordinates declared by `pom.xml`. Earlier revisions of this file
 advertised the group `com.cpz.sim`, which no longer matches any artifact this
 project produces.
 
-Available in `0.1.0-alpha.1`:
+Available in `0.1.0-SNAPSHOT`:
 
 - Optional JSON operator alert policy preserves raw health diagnostics while selecting actionable reasons; see [Alert policy](docs/alert-policy.md).
 - JSON-configurable datacenter definitions with `layout.racks`, `serverModels` and `servers`.
@@ -129,13 +129,13 @@ Toolchain:
 
 Install first when it is not reachable from a configured repository:
 
-- `com.cpz.sim.foundation:cpz-sim-foundation:0.1.0-alpha.1`. It provides
+- `io.github.cdpoloz:cpz-sim-foundation:0.1.0-SNAPSHOT`. It provides
   `SimulationEngine`, `SimulationClock` and `SimulationTick`, and it is not
   published on Maven Central. Build and install it before this project.
 
 Resolved transitively by Maven, with no action from a consumer:
 
-- `io.github.cdpoloz:cpz-utils:0.2.4` (`FractalNoise`, `PerlinNoise`, `Timer`).
+- `io.github.cdpoloz:cpz-utils:0.2.5` (`FractalNoise`, `PerlinNoise`, `Timer`).
 - `com.fasterxml.jackson.core:jackson-databind:2.21.4` (JSON configuration).
 - `org.apache.poi:poi-ooxml:6.0.0` (XLSX customer datasets and templates). It is
   a `compile` dependency, so it and its own transitive artifacts reach every
@@ -191,7 +191,7 @@ mvn clean install
 If `cpz-sim-foundation` is not published in a reachable repository, install it in
 the local Maven repository before building this project.
 
-The coordinates `com.cpz.sim.datacenter:cpz-sim-datacenter:0.1.0-alpha.1` are
+The coordinates `io.github.cdpoloz:cpz-sim-datacenter:0.1.0-SNAPSHOT` are
 reused across revisions, so a local repository can hold an older build under the
 same coordinates. When a consumer must run against a specific revision, install
 that revision and check the resolved artifact instead of assuming it:
@@ -208,9 +208,9 @@ Maven dependency for a consumer such as `cpz-sim-datacenter-ui`:
 
 ```xml
 <dependency>
-    <groupId>com.cpz.sim.datacenter</groupId>
+    <groupId>io.github.cdpoloz</groupId>
     <artifactId>cpz-sim-datacenter</artifactId>
-    <version>0.1.0-alpha.1</version>
+    <version>0.1.0-SNAPSHOT</version>
 </dependency>
 ```
 

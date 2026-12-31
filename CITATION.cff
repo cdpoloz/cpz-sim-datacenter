@@ -6,6 +6,6 @@ authors:
   - family-names: "Polo Zamora"
     given-names: "Carlos"
     website: "https://github.com/cdpoloz"
-version: "0.1.0-alpha.1"
+version: "0.1.0-SNAPSHOT"
 repository-code: "https://github.com/cdpoloz/cpz-sim-datacenter"
 license: Apache-2.0
