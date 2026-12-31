@@ -218,30 +218,45 @@ class SiteDurableArchiveTest {
     void keepsTheFailedPublicationAndEverythingBehindIt() throws InterruptedException {
         BarrierSink sink = new BarrierSink();
         sink.failAtTick = 2L;
+        // One permit, and only one, so the writer can finish tick 1 and nothing else. Tick 2 then
+        // parks inside the sink before it can fail, which is what keeps tick 3 reservable: with
+        // the gate open the writer could fail tick 2 first and reserve() would rightly refuse.
+        sink.gateShut();
+        sink.letThrough(1);
         SiteDurableArchive archive = new SiteDurableArchive(sink, 4);
-        archive.reserve();
-        archive.publish(snapshot(1L));
-        assertEquals(List.of(1L), sink.drainAccepted(1));
-        archive.reserve();
-        archive.publish(snapshot(2L));
-        archive.reserve();
-        archive.publish(snapshot(3L));
+        try {
+            archive.reserve();
+            archive.publish(snapshot(1L));
+            assertEquals(List.of(1L), sink.drainAccepted(1));
+            archive.reserve();
+            archive.publish(snapshot(2L));
+            archive.reserve();
+            archive.publish(snapshot(3L));
+            // Tick 3 is reserved and published. Only now may tick 2 reach its failure.
+            sink.letThrough(8);
 
-        SiteArchiveFailure failure = awaitFailure(archive);
+            SiteArchiveFailure failure = awaitFailure(archive);
 
-        assertEquals(2L, failure.tickIndex());
-        assertEquals(1L, failure.durableTickIndex(), "tick 1 is on disk and stays said so");
-        assertEquals(1L, archive.lastAcceptedTickIndex());
-        // The failed publication and the one behind it are both still there.
-        assertEquals(2, archive.pendingCount());
-        assertTrue(failure.describe().contains("tick 2"));
-        assertEquals(SiteArchiveException.class, failure.causeType());
-        assertThrows(SiteArchiveException.class, archive::requireNoFailure);
-        assertThrows(SiteArchiveException.class, archive::drain);
-        assertThrows(SiteArchiveException.class, archive::close);
-        // Closing with an unresolved failure publishes no partial period and empties nothing.
-        assertEquals(0, sink.closeCalls.get());
-        assertEquals(2, archive.pendingCount());
+            assertEquals(2L, failure.tickIndex());
+            assertEquals(1L, failure.durableTickIndex(), "tick 1 is on disk and stays said so");
+            assertEquals(1L, archive.lastAcceptedTickIndex());
+            // The failed publication and the one behind it are both still there.
+            assertEquals(2, archive.pendingCount());
+            assertTrue(failure.describe().contains("tick 2"));
+            assertEquals(SiteArchiveException.class, failure.causeType());
+            assertThrows(SiteArchiveException.class, archive::requireNoFailure);
+            assertThrows(SiteArchiveException.class, archive::drain);
+            assertThrows(SiteArchiveException.class, archive::close);
+            // Closing with an unresolved failure publishes no partial period and empties nothing.
+            assertEquals(0, sink.closeCalls.get());
+            assertEquals(2, archive.pendingCount());
+        } catch (Throwable primary) {
+            // Leaving early here would strand the writer: nothing above closes the archive, so
+            // the daemon stays waiting on workAvailable whether the queue is empty or a failure
+            // is pending, and a green fork proves nothing about it having finished.
+            stopWriter(sink, archive, primary);
+            throw primary;
+        }
     }
 
     @Test
@@ -249,25 +264,37 @@ class SiteDurableArchiveTest {
             throws InterruptedException {
         BarrierSink sink = new BarrierSink();
         sink.failAtTick = 2L;
+        // Same single permit as the retention case: the writer gets through tick 1 and parks on
+        // tick 2, so all three ticks are reserved and published before any failure exists. The
+        // queue holds four, so ticks 2 and 3 can both be pending while the writer waits.
+        sink.gateShut();
+        sink.letThrough(1);
         try (SiteDurableArchive archive = new SiteDurableArchive(sink, 4)) {
-            for (long tick = 1L; tick <= 3L; tick++) {
-                archive.reserve();
-                archive.publish(snapshot(tick));
+            try {
+                for (long tick = 1L; tick <= 3L; tick++) {
+                    archive.reserve();
+                    archive.publish(snapshot(tick));
+                }
+                // Enough permits for tick 2 to fail, for its retry, and for tick 3 behind it.
+                sink.letThrough(8);
+                awaitFailure(archive);
+                sink.failAtTick = -1L;
+
+                assertTrue(archive.retry());
+                archive.drain();
+
+                // Ticks 1, 2 and 3 were accepted once each, in order, and tick 2 was offered
+                // twice: once when it failed and once when it was retried. Nothing was skipped.
+                assertEquals(List.of(1L, 2L, 3L), sink.drainAccepted(3));
+                assertEquals(List.of(1L, 2L, 2L, 3L), new ArrayList<>(sink.entered));
+                assertEquals(3L, archive.lastAcceptedTickIndex());
+                assertEquals(0, archive.pendingCount());
+                assertTrue(archive.failure().isEmpty());
+                assertFalse(archive.retry(), "there was nothing left to retry");
+            } finally {
+                // Released before close(), which waits for the writer to drain.
+                sink.letThrough(8);
             }
-            awaitFailure(archive);
-            sink.failAtTick = -1L;
-
-            assertTrue(archive.retry());
-            archive.drain();
-
-            // Ticks 1, 2 and 3 were accepted once each, in order, and tick 2 was offered twice:
-            // once when it failed and once when it was retried. Nothing was skipped.
-            assertEquals(List.of(1L, 2L, 3L), sink.drainAccepted(3));
-            assertEquals(List.of(1L, 2L, 2L, 3L), new ArrayList<>(sink.entered));
-            assertEquals(3L, archive.lastAcceptedTickIndex());
-            assertEquals(0, archive.pendingCount());
-            assertTrue(archive.failure().isEmpty());
-            assertFalse(archive.retry(), "there was nothing left to retry");
         }
     }
 
@@ -372,6 +399,35 @@ class SiteDurableArchiveTest {
     }
 
     // Helpers
+
+    /**
+     * Clears the writer out of the way when a test leaves early, without touching what failed.
+     *
+     * <p>Order matters. {@link SiteDurableArchive#close()} joins the writer, so closing while an
+     * offer is still parked on the gate would wait on a thread that cannot move. The gate is
+     * opened first, which lets that offer return, and only then is the archive closed, which
+     * signals the writer and joins it.
+     *
+     * <p>Nothing here may replace the failure the test actually found: a close that raises is
+     * attached to {@code primary} as a suppressed exception instead. An interrupted close already
+     * restores the interrupt status before it raises, so that flag survives this too. An archive
+     * that the test closed itself is left alone, which keeps the deliberate failing close and its
+     * assertions intact on the normal path.
+     *
+     * @param sink    the sink whose gate may still be holding the writer
+     * @param archive the archive to close when the test did not close it itself
+     * @param primary what actually went wrong, and what the caller is about to rethrow
+     */
+    private static void stopWriter(BarrierSink sink, SiteDurableArchive archive,
+            Throwable primary) {
+        sink.letThrough(8);
+        if (archive.isClosed()) return;
+        try {
+            archive.close();
+        } catch (RuntimeException secondary) {
+            primary.addSuppressed(secondary);
+        }
+    }
 
     private static SiteArchiveFailure awaitFailure(SiteDurableArchive archive)
             throws InterruptedException {
